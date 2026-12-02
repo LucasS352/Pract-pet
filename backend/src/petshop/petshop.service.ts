@@ -2810,6 +2810,255 @@ export class PetshopService {
     };
   }
 
+  /**
+   * Ajusta o valor de um serviço adicional/diferença (avulso em aberto ou somado ao pacote pendente),
+   * mantendo em sincronia o contrato de pacote, comanda aberta, ledger e histórico do atendimento.
+   */
+  async updateAppointmentServicePrice(id: string, serviceRowId: string, body: any, req?: any) {
+    const prisma = await this.prisma();
+    const { userId } = this.tenantContext.get();
+    const rawAmount = body?.price ?? body?.priceSnapshot ?? body?.amount;
+    if (rawAmount === undefined || rawAmount === null || String(rawAmount).trim() === '') {
+      throw new BadRequestException('Informe o novo valor do item.');
+    }
+    const nextCents = moneyCents(rawAmount, 'Valor');
+    const nextDec = new Prisma.Decimal(nextCents).div(100).toDecimalPlaces(2);
+    const reason = optionalText(body?.reason) || undefined;
+
+    let actorOp: { id: string; name: string } | null = null;
+    if (req?.headers?.['x-operator-token']) {
+      try {
+        actorOp = await this.commissions.sessionOperator(req);
+      } catch {}
+    }
+    const displayName = actorOp?.name || (await this.resolveUserDisplayName(prisma, userId, req)) || req?.user?.name || req?.user?.email || 'Administrador';
+
+    const updated = await prisma.$transaction(async tx => {
+      if (typeof tx.$queryRaw === 'function') {
+        await tx.$queryRaw`SELECT id FROM pet_appointments WHERE id = ${id} FOR UPDATE`;
+      }
+      const current = await tx.petAppointment.findUnique({
+        where: { id },
+        include: {
+          pet: true,
+          customer: true,
+          professional: { select: { id: true, name: true } },
+          services: {
+            include: {
+              service: true,
+              customerPackage: true,
+              customerPackageItem: true,
+            },
+          },
+        },
+      });
+      if (!current) throw new NotFoundException('Agendamento não encontrado.');
+      if (['cancelled', 'no_show'].includes(current.status)) {
+        throw new BadRequestException('Não é possível alterar valores em atendimento cancelado ou marcado como falta.');
+      }
+
+      const svc = (current.services || []).find((s: any) => s.id === serviceRowId);
+      if (!svc) throw new NotFoundException('Serviço não encontrado neste atendimento.');
+      if (svc.isCombo || svc.comboParentId) {
+        throw new BadRequestException('Não é possível alterar o valor diretamente em itens de combo.');
+      }
+      if (['reserved', 'consumed'].includes(svc.coverageStatus)) {
+        throw new BadRequestException('Sessão coberta pelo pacote não pode ter valor editado diretamente. Use "Trocar serviço" se desejar alterar.');
+      }
+      if (svc.chargedSaleId) {
+        throw new BadRequestException('Este item já foi pago no caixa. Estorne o pagamento antes de alterar o valor.');
+      }
+
+      const prevCents = moneyCents(Number(svc.priceSnapshot || 0), 'Valor atual');
+      const coveredCents = moneyCents(Number(svc.coveredAmount || 0), 'Valor coberto');
+      const isBundledIntoPackage = Boolean(svc.customerPackageId) && coveredCents > 0 && coveredCents >= prevCents - 1;
+
+      if (nextCents === prevCents) {
+        return current;
+      }
+
+      const prevDec = new Prisma.Decimal(prevCents).div(100).toDecimalPlaces(2);
+      const prevFmt = prevDec.toFixed(2).replace('.', ',');
+      const nextFmt = nextDec.toFixed(2).replace('.', ',');
+
+      if (isBundledIntoPackage && svc.customerPackageId) {
+        const bundledContractId = svc.customerPackageId;
+        if (typeof tx.$queryRaw === 'function') {
+          await tx.$queryRaw(Prisma.sql`SELECT id FROM customer_pet_packages WHERE id = ${bundledContractId} FOR UPDATE`);
+        }
+        const lockedContract = await tx.customerPetPackage.findUnique({
+          where: { id: bundledContractId },
+          include: { items: true },
+        });
+        if (!lockedContract) throw new NotFoundException('Contrato de pacote vinculado não encontrado.');
+
+        await this.packages.adjustPendingContractValueInTx(tx, {
+          contract: lockedContract,
+          previousCents: prevCents,
+          nextCents,
+          description: svc.nameSnapshot,
+          appointmentId: id,
+          petId: current.petId,
+          actor: {
+            userId: userId || undefined,
+            operatorId: actorOp?.id,
+            name: displayName,
+          },
+          reason,
+        });
+
+        await tx.petAppointmentService.update({
+          where: { id: svc.id },
+          data: {
+            priceSnapshot: nextDec,
+            coveredAmount: nextDec,
+            customerPackageId: nextCents === 0 ? null : svc.customerPackageId,
+          },
+        });
+      } else {
+        if (coveredCents > 0) {
+          throw new BadRequestException('Item com cobertura parcial não suporta ajuste direto de valor.');
+        }
+
+        const paidComanda = await tx.comanda.findFirst({
+          where: { notes: { contains: id }, status: 'closed', sale: { is: { status: 'completed' } } },
+          orderBy: { sale: { createdAt: 'desc' } },
+          select: { sale: { select: { id: true, createdAt: true } } },
+        });
+        const existingHistory = Array.isArray(current.stageHistory) ? (current.stageHistory as any[]) : [];
+        const isPostPaymentExtra = paidComanda?.sale
+          ? existingHistory.some(
+              (entry: any) =>
+                entry?.kind === 'service_added' &&
+                entry.appointmentServiceId === svc.id &&
+                new Date(entry.at).getTime() > paidComanda.sale!.createdAt.getTime(),
+            )
+          : false;
+
+        if (paidComanda?.sale && !isPostPaymentExtra) {
+          throw new BadRequestException('Atendimento já pago. Estorne o pagamento antes de alterar o valor deste item.');
+        }
+        if (current.status === 'delivered' && !isPostPaymentExtra) {
+          throw new BadRequestException('Atendimento concluído não permite alterar o valor de serviços encerrados.');
+        }
+
+        if (tx.petCommission?.findMany) {
+          const comms = await tx.petCommission.findMany({
+            where: { appointmentServiceId: svc.id },
+          });
+          if (comms.some((row: any) => ['APPROVED', 'PAID', 'REVERSED'].includes(row.state))) {
+            throw new BadRequestException(
+              'Este item possui comissão aprovada, paga ou estornada. Não é possível alterar o valor sem perder a auditoria.',
+            );
+          }
+          for (const row of comms) {
+            if (!['PENDING', 'AWAITING_PAYMENT'].includes(row.state)) continue;
+            const nextCommissionAmt =
+              row.ruleKind === 'PERCENT'
+                ? nextDec.mul(new Prisma.Decimal(row.ruleValue)).div(100).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
+                : row.ruleKind === 'FIXED'
+                  ? new Prisma.Decimal(row.ruleValue).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
+                  : new Prisma.Decimal(0);
+            await tx.petCommission.update({
+              where: { id: row.id },
+              data: {
+                baseAmount: nextDec,
+                amount: nextCommissionAmt,
+              },
+            });
+          }
+        }
+
+        await tx.petAppointmentService.update({
+          where: { id: svc.id },
+          data: { priceSnapshot: nextDec },
+        });
+      }
+
+      const existingHistory = Array.isArray(current.stageHistory) ? (current.stageHistory as any[]) : [];
+      const nextHistory = [
+        ...existingHistory,
+        {
+          kind: 'service_value_updated',
+          status: current.status,
+          label: `Valor ajustado: ${svc.nameSnapshot}`,
+          notes: `De R$ ${prevFmt} para R$ ${nextFmt}${isBundledIntoPackage ? ' (atualizado no pacote)' : ''}${reason ? ` · ${reason}` : ''}`,
+          appointmentServiceId: svc.id,
+          serviceId: svc.serviceId,
+          previousAmount: Number(prevDec),
+          nextAmount: Number(nextDec),
+          addedToPackage: isBundledIntoPackage,
+          at: new Date().toISOString(),
+          userId: actorOp?.id || userId || null,
+          userName: displayName,
+        },
+      ];
+
+      const saved = await tx.petAppointment.update({
+        where: { id },
+        data: { stageHistory: nextHistory },
+        include: {
+          pet: true,
+          customer: true,
+          professional: { select: { id: true, name: true } },
+          services: {
+            include: {
+              service: true,
+              customerPackage: {
+                select: { id: true, planNameSnapshot: true, expiresAt: true, status: true, paymentStatus: true },
+              },
+              customerPackageItem: {
+                select: {
+                  id: true,
+                  unitValueSnapshot: true,
+                  totalQuantity: true,
+                  usedQuantity: true,
+                  reservedQuantity: true,
+                  availableQuantity: true,
+                },
+              },
+              comboParent: true,
+              comboComponents: true,
+            },
+          },
+        },
+      });
+
+      if (!isBundledIntoPackage && typeof tx.comanda?.findFirst === 'function') {
+        const openComanda = await tx.comanda.findFirst({
+          where: { status: { in: ['open', 'waiting_payment'] }, saleId: null, notes: { contains: id } },
+          select: { id: true },
+        });
+        if (openComanda) {
+          const paidComanda = await tx.comanda.findFirst({
+            where: { notes: { contains: id }, status: 'closed', sale: { is: { status: 'completed' } } },
+            select: { id: true },
+          });
+          const refreshedCmd = await this.ensureComandaForAppointment(tx, id, Boolean(paidComanda), Boolean(paidComanda));
+          if (!refreshedCmd) {
+            await tx.comanda.update({
+              where: { id: openComanda.id },
+              data: {
+                status: 'cancelled',
+                notes: `Comanda zerada após ajuste de valor em ${id}`,
+              },
+            });
+          }
+        }
+      }
+
+      return saved;
+    });
+
+    const baseResult = {
+      ...updated,
+      transport: parseAppointmentTransport(updated.checkInNotes),
+      resolvedStages: this.pricing.resolveAppointmentStages(updated),
+    };
+    const [withPayment] = await this.attachPaymentStatus(prisma, [baseResult]);
+    return withPayment || baseResult;
+  }
+
   async receivePayment(id: string, body: any, req: any) {
     const actor = req.headers?.['x-operator-token'] ? await this.commissions.sessionOperator(req) : null;
     if (req.user.role === 'operator' && !actor) throw new ForbiddenException('Identifique o colaborador com PIN.');

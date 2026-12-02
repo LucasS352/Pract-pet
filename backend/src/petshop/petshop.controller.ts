@@ -74,6 +74,15 @@ export class PetshopController {
   async exchangeAppointmentPackageService(@Param('id') id: string, @Body() body: any, @Req() req: any) {
     return this.packages.exchangeAppointmentPackageService(id, body, await this.resolvePackageActor(req, body));
   }
+  @Patch('appointments/:id/services/:serviceRowId/price')
+  updateAppointmentServicePrice(
+    @Param('id') id: string,
+    @Param('serviceRowId') serviceRowId: string,
+    @Body() body: any,
+    @Req() req: any,
+  ) {
+    return this.petshop.updateAppointmentServicePrice(id, serviceRowId, body, req);
+  }
   @Get('appointments/:id/payment') appointmentPayment(@Param('id') id: string) { return this.petshop.appointmentPayment(id); }
   @Post('appointments/:id/reverse-payment') reverseAppointmentPayment(@Param('id') id: string, @Body('reason') reason: string) { return this.petshop.reverseAppointmentPayment(id, reason); }
   @Patch('appointments/:id') updateAppointment(@Param('id') id: string, @Body() body: any, @Req() req: any) { return this.petshop.updateAppointment(id, body, req); }
@@ -177,6 +186,11 @@ export class PetshopController {
       userId: req.user?.sub || req.user?.id,
       name: req.user?.name || req.user?.email,
     });
+  }
+
+  @Post('packages/contracts/:id/reverse-payment')
+  async reversePackagePayment(@Param('id') id: string, @Body() body: any, @Req() req: any) {
+    return this.packages.reverseContractPayment(id, body, await this.resolvePackageActor(req, body));
   }
 
   @Post('packages/contracts/:id/refund-session')

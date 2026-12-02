@@ -415,7 +415,7 @@ export function resolveAppointmentSteps(apt?: Appointment | null): Array<{ key: 
 
 export type StageHistoryEntry = {
   status: string;
-  kind?: 'service_added' | 'prepayment' | 'additional_charge' | 'additional_charge_reversed' | string;
+  kind?: 'service_added' | 'service_value_updated' | 'prepayment' | 'additional_charge' | 'additional_charge_reversed' | string;
   appointmentServiceId?: string;
   commissionRecipientName?: string | null;
   commissionAmount?: number;
@@ -584,6 +584,14 @@ export type PackageScheduledAppointment = {
   updatedAt: string;
   pendingUpgradeTotal?: number;
   pendingExtraTotal?: number;
+  editablePriceItems?: Array<{
+    id: string;
+    serviceId?: string | null;
+    nameSnapshot: string;
+    priceSnapshot: number;
+    coveredAmount: number;
+    isBundledIntoPackage: boolean;
+  }>;
   stageHistory?: StageHistoryEntry[] | null;
   professional?: { id: string; name: string } | null;
   pet: { id: string; name: string; species?: string | null; size?: string | null; coatType?: string | null };
@@ -770,6 +778,8 @@ export const PACKAGE_EVENT_TYPE_LABELS: Record<string, { label: string; color: s
   SERVICE_SWAP_OUT: { label: 'Troca (Saída)', color: 'bg-amber-50 text-amber-800 border-amber-200' },
   SERVICE_SWAP_IN: { label: 'Troca (Entrada)', color: 'bg-indigo-50 text-indigo-800 border-indigo-200' },
   VALUE_ADJUSTMENT: { label: 'Ajuste de Valor', color: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
+  PAYMENT_RECEIVED: { label: 'Recebimento Confirmado', color: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  PAYMENT_REVERSED: { label: 'Pagamento Estornado', color: 'bg-rose-50 text-rose-700 border-rose-200' },
 };
 
 export function getPackageStatusMeta(contract: Pick<CustomerPetPackage, 'status' | 'paymentStatus' | 'expiresAt'>) {
@@ -804,9 +814,11 @@ export function extractStageOperatorsSummary(
       entry.skipped ||
       entry.kind === 'service_added' ||
       entry.kind === 'service_swapped' ||
+      entry.kind === 'service_value_updated' ||
       entry.kind === 'taxi_added' ||
       entry.kind === 'prepayment' ||
-      entry.kind === 'additional_charge'
+      entry.kind === 'additional_charge' ||
+      entry.kind === 'additional_charge_reversed'
     ) {
       continue;
     }
@@ -840,6 +852,9 @@ export function getHistoryEntryBadge(entry: StageHistoryEntry): { label: string;
   }
   if (entry.kind === 'service_added') {
     return { label: 'Adicionado', cls: 'bg-sky-50 border-sky-200 text-sky-800' };
+  }
+  if (entry.kind === 'service_value_updated') {
+    return { label: 'Valor ajustado', cls: 'bg-amber-50 border-amber-200 text-amber-900' };
   }
   if (entry.kind === 'prepayment' || entry.kind === 'additional_charge') {
     return { label: 'Pagamento', cls: 'bg-emerald-50 border-emerald-200 text-emerald-800' };

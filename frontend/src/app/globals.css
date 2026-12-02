@@ -17,6 +17,11 @@ body {
   touch-action: pan-x pan-y;
 }
 
+/* Mantém a largura da página quando um modal bloqueia a rolagem do body. */
+html {
+  scrollbar-gutter: stable;
+}
+
 :where(a, button, input, select, textarea, [role="button"], label) {
   touch-action: manipulation;
 }

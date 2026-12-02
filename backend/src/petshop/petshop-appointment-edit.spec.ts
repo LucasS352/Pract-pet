@@ -1,3 +1,5 @@
+import { BadRequestException } from '@nestjs/common';
+import { PACKAGE_UPGRADE_SERVICE_ID } from './petshop-packages.service';
 import { PetshopService } from './petshop.service';
 import { PetshopPricingService } from './petshop-pricing.service';
 
@@ -132,5 +134,223 @@ describe('edição de serviços do atendimento', () => {
       },
       data: { executedAt: new Date(nextStart) },
     });
+  });
+});
+
+describe('PetshopService — Edição de valor de serviço/diferença (updateAppointmentServicePrice)', () => {
+  function buildPriceHarness(opts?: {
+    aptStatus?: string;
+    serviceRow?: Partial<any>;
+    contract?: Partial<any> | null;
+    commissions?: any[];
+    paidComanda?: any;
+  }) {
+    const svcRow: any = {
+      id: 'apt-svc-1',
+      appointmentId: 'apt-1',
+      serviceId: PACKAGE_UPGRADE_SERVICE_ID,
+      nameSnapshot: 'Diferença (Banho + tosa higiênica por Banho + tosa na máquina)',
+      priceSnapshot: 30,
+      coveredAmount: 30,
+      coverageStatus: 'none',
+      customerPackageId: 'pkg-1',
+      chargedSaleId: null,
+      isCombo: false,
+      comboParentId: null,
+      ...(opts?.serviceRow || {}),
+    };
+    const contractRow: any =
+      opts?.contract === null
+        ? null
+        : {
+            id: 'pkg-1',
+            customerId: 'cust-1',
+            status: 'active',
+            paymentStatus: 'pending',
+            basePriceSnapshot: 165,
+            finalPrice: 165,
+            comandaId: 'cmd-pkg-1',
+            notes: null,
+            items: [{ id: 'pkg-item-1' }],
+            ...(opts?.contract || {}),
+          };
+    const appointmentRow: any = {
+      id: 'apt-1',
+      petId: 'pet-1',
+      customerId: 'cust-1',
+      status: opts?.aptStatus || 'scheduled',
+      checkInNotes: null,
+      stageHistory: [{ status: 'scheduled', label: 'Agendado', at: '2026-12-01T10:00:00.000Z' }],
+      services: [svcRow],
+      pet: { id: 'pet-1', name: 'Tekila' },
+      customer: { id: 'cust-1', name: 'Tutor' },
+      professional: null,
+    };
+
+    const updatedAppointmentServices: any[] = [];
+    const updatedCommissions: any[] = [];
+    const adjustPendingContractValueInTx = jest.fn().mockResolvedValue(undefined);
+    const ensureComandaForAppointment = jest.fn().mockResolvedValue({ id: 'cmd-apt-1' });
+
+    const tx: any = {
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      petAppointment: {
+        findUnique: jest.fn().mockResolvedValue(appointmentRow),
+        update: jest.fn().mockImplementation(async ({ data }) => ({
+          ...appointmentRow,
+          stageHistory: data.stageHistory,
+          services: appointmentRow.services.map((s: any) =>
+            updatedAppointmentServices.length ? { ...s, ...updatedAppointmentServices[updatedAppointmentServices.length - 1] } : s,
+          ),
+        })),
+      },
+      customerPetPackage: {
+        findUnique: jest.fn().mockResolvedValue(contractRow),
+      },
+      petAppointmentService: {
+        update: jest.fn().mockImplementation(async ({ data }) => {
+          updatedAppointmentServices.push(data);
+          Object.assign(svcRow, data);
+          return svcRow;
+        }),
+      },
+      comanda: {
+        findFirst: jest.fn().mockResolvedValue(opts?.paidComanda ?? null),
+      },
+      petCommission: {
+        findMany: jest.fn().mockResolvedValue(opts?.commissions ?? []),
+        update: jest.fn().mockImplementation(async ({ where, data }) => {
+          updatedCommissions.push({ id: where.id, ...data });
+          return { id: where.id, ...data };
+        }),
+      },
+    };
+
+    const prisma: any = {
+      $transaction: jest.fn((cb: any) => cb(tx)),
+      comanda: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+
+    const service = new PetshopService(
+      { getTenantClient: jest.fn().mockResolvedValue(prisma) } as any,
+      { get: jest.fn().mockReturnValue({ tenantId: 't-1', databaseUrl: 'mysql://test', userId: 'u-1' }) } as any,
+      {} as any,
+      { adjustPendingContractValueInTx } as any,
+      {} as any,
+      new PetshopPricingService(),
+      { sessionOperator: jest.fn().mockResolvedValue({ id: 'op-1', name: 'Juliana' }) } as any,
+      {} as any,
+    );
+    (service as any).ensureComandaForAppointment = ensureComandaForAppointment;
+
+    return {
+      service,
+      svcRow,
+      updatedAppointmentServices,
+      updatedCommissions,
+      adjustPendingContractValueInTx,
+      ensureComandaForAppointment,
+    };
+  }
+
+  it('ajusta item "Somado ao pacote" de R$ 30 para R$ 35 propagando ao contrato e histórico sem quebrar comanda avulsa', async () => {
+    const h = buildPriceHarness();
+
+    const updated: any = await h.service.updateAppointmentServicePrice(
+      'apt-1',
+      'apt-svc-1',
+      { price: 35, reason: 'Valor lançado incorreto' },
+      { user: { role: 'admin', name: 'Juliana' } },
+    );
+
+    expect(h.adjustPendingContractValueInTx).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        previousCents: 3000,
+        nextCents: 3500,
+        appointmentId: 'apt-1',
+        petId: 'pet-1',
+        reason: 'Valor lançado incorreto',
+      }),
+    );
+    expect(Number(h.updatedAppointmentServices[0].priceSnapshot)).toBe(35);
+    expect(Number(h.updatedAppointmentServices[0].coveredAmount)).toBe(35);
+    expect(h.updatedAppointmentServices[0].customerPackageId).toBe('pkg-1');
+    expect(h.ensureComandaForAppointment).not.toHaveBeenCalled();
+    expect(updated.stageHistory).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'service_value_updated',
+          appointmentServiceId: 'apt-svc-1',
+          previousAmount: 30,
+          nextAmount: 35,
+          addedToPackage: true,
+        }),
+      ]),
+    );
+  });
+
+  it('desvincula customerPackageId quando item "Somado ao pacote" é reduzido para R$ 0,00', async () => {
+    const h = buildPriceHarness();
+
+    await h.service.updateAppointmentServicePrice(
+      'apt-1',
+      'apt-svc-1',
+      { price: 0, reason: 'Sem cobrança adicional' },
+      { user: { role: 'admin', name: 'Juliana' } },
+    );
+
+    expect(h.adjustPendingContractValueInTx).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ previousCents: 3000, nextCents: 0 }),
+    );
+    expect(Number(h.updatedAppointmentServices[0].priceSnapshot)).toBe(0);
+    expect(Number(h.updatedAppointmentServices[0].coveredAmount)).toBe(0);
+    expect(h.updatedAppointmentServices[0].customerPackageId).toBeNull();
+  });
+
+  it('recalcula comissão PERCENT pendente ao editar valor de serviço avulso não pago', async () => {
+    const h = buildPriceHarness({
+      serviceRow: {
+        serviceId: 'srv-extra',
+        nameSnapshot: 'Hidratação',
+        priceSnapshot: 40,
+        coveredAmount: 0,
+        customerPackageId: null,
+        coverageStatus: 'none',
+      },
+      contract: null,
+      commissions: [
+        { id: 'comm-1', state: 'PENDING', ruleKind: 'PERCENT', ruleValue: 25 },
+      ],
+    });
+
+    await h.service.updateAppointmentServicePrice(
+      'apt-1',
+      'apt-svc-1',
+      { price: 60 },
+      { user: { role: 'admin', name: 'Juliana' } },
+    );
+
+    expect(Number(h.updatedAppointmentServices[0].priceSnapshot)).toBe(60);
+    expect(Number(h.updatedCommissions[0].baseAmount)).toBe(60);
+    expect(Number(h.updatedCommissions[0].amount)).toBe(15);
+  });
+
+  it('bloqueia edição direta de sessão reservada do pacote ou item já pago no caixa', async () => {
+    const reserved = buildPriceHarness({
+      serviceRow: { coverageStatus: 'reserved', coveredAmount: 0 },
+    });
+    await expect(
+      reserved.service.updateAppointmentServicePrice('apt-1', 'apt-svc-1', { price: 50 }),
+    ).rejects.toThrow(BadRequestException);
+
+    const charged = buildPriceHarness({
+      serviceRow: { chargedSaleId: 'sale-9', coverageStatus: 'none', coveredAmount: 0, customerPackageId: null },
+      contract: null,
+    });
+    await expect(
+      charged.service.updateAppointmentServicePrice('apt-1', 'apt-svc-1', { price: 50 }),
+    ).rejects.toThrow(BadRequestException);
   });
 });

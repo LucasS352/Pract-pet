@@ -1,6 +1,8 @@
 import { PackagePaymentFields, type PackagePaymentRow, packagePaymentLabels, paymentAmount, packagePaymentsValid } from './PackagePaymentFields';
+import { addDaysYmd, generateRecurringSessions, inferRecurrenceDays, localYmd, type RecurringSession } from './packageRecurrence';
 import { PaymentModal } from '@/components/PaymentModal';
 import { ExchangePackageServiceModal, type ExchangePackageServiceTarget } from './ExchangePackageServiceModal';
+import { EditAppointmentServicePriceModal, type EditAppointmentServicePriceTarget } from './EditAppointmentServicePriceModal';
 import { RescheduleAppointmentModal } from './RescheduleAppointmentModal';
 import { usePetshopContext } from '@/layouts/PetshopLayout';
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -126,7 +128,7 @@ export default function PetshopPackagesPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { operator } = useShift();
-  const { tenant } = usePetshopContext();
+  const { tenant, isRestrictedStaff } = usePetshopContext();
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('contracts');
   const [loading, setLoading] = useState(true);
@@ -205,7 +207,9 @@ export default function PetshopPackagesPage() {
     customPrice: '',
     discountAmount: '0',
     validityDays: 30,
-    startDate: new Date().toISOString().slice(0, 10),
+    startDate: localYmd(),
+    firstSessionDate: localYmd(),
+    intervalDays: 7,
     billingMode: 'paid' as 'paid' | 'comanda',
     paymentMethod: 'pix',
     notes: '',
@@ -221,17 +225,8 @@ export default function PetshopPackagesPage() {
     fixedDayOfWeek: 5, // 5 = Sexta-feira
     fixedTime: '15:00',
   });
-  const [scheduledSessions, setScheduledSessions] = useState<
-    Array<{
-      date: string;
-      time: string;
-      serviceId: string;
-      petId?: string;
-      customEdited?: boolean;
-      completed?: boolean;
-      stageOperators?: { bathing?: string; grooming?: string; finishing?: string };
-    }>
-  >([]);
+  const [scheduledSessions, setScheduledSessions] = useState<RecurringSession[]>([]);
+  const [renewalHint, setRenewalHint] = useState<{ lastDate?: string; nextDate: string; petName: string } | null>(null);
   const [selectedPetIds, setSelectedPetIds] = useState<string[]>([]);
   const [multiPetMode, setMultiPetMode] = useState<'shared' | 'per_pet'>('per_pet');
   const [activeSchedulePetId, setActiveSchedulePetId] = useState<string>('all');
@@ -293,6 +288,7 @@ export default function PetshopPackagesPage() {
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const [submittingCancel, setSubmittingCancel] = useState(false);
   const [exchangeTarget, setExchangeTarget] = useState<ExchangePackageServiceTarget | null>(null);
+  const [editPriceTarget, setEditPriceTarget] = useState<EditAppointmentServicePriceTarget | null>(null);
   const [rescheduleModalAppointment, setRescheduleModalAppointment] = useState<Appointment | null>(null);
   const [collapsedSessionHistories, setCollapsedSessionHistories] = useState<Record<string, boolean>>({});
   const [showAllLedgerEvents, setShowAllLedgerEvents] = useState(false);
@@ -301,12 +297,28 @@ export default function PetshopPackagesPage() {
     customerName: string;
     total: number;
   } | null>(null);
+  const [reverseContractTarget, setReverseContractTarget] = useState<{
+    contractId: string;
+    customerName: string;
+    description: string;
+    total: number;
+    isGroup: boolean;
+    hasSale: boolean;
+  } | null>(null);
+  const [reverseContractReason, setReverseContractReason] = useState('');
+  const [submittingReverseContract, setSubmittingReverseContract] = useState(false);
+  const contractOpenRequestRef = useRef(0);
 
   useEffect(() => {
     const contractId = selectedContract?.id;
     if (!contractId) return;
     setShowAllLedgerEvents(false);
     setCollapsedSessionHistories({});
+    if (selectedContract.scheduledAppointments !== undefined) {
+      setLoadingContractDetails(false);
+      setContractDetailsError(false);
+      return;
+    }
     let active = true;
     setLoadingContractDetails(true);
     setContractDetailsError(false);
@@ -394,11 +406,19 @@ export default function PetshopPackagesPage() {
       const activePlan = plans.find(p => p.active) || plans[0];
 
       if (activePlan) {
+        setScheduledSessions([]);
+        setRenewalHint(null);
+        resetPastOperators();
         setContractForm(prev => ({
           ...prev,
           customerId: resolvedTutorId,
           petId: foundPet?.id || '',
           packagePlanId: activePlan.id,
+          startDate: localYmd(),
+          firstSessionDate: localYmd(),
+          intervalDays: inferRecurrenceDays(activePlan),
+          fixedDayOfWeek: 5,
+          fixedTime: '15:00',
           validityDays: activePlan.validityDays,
           species: foundPet?.species || 'dog',
           size: foundPet?.size || 'small',
@@ -563,96 +583,89 @@ export default function PetshopPackagesPage() {
     const hasAddr = Boolean(selectedTutorObj.address && selectedTutorObj.address.trim().length > 0);
     setContractForm(prev => ({
       ...prev,
-      customerStreet: parsedAddr.street,
-      customerNeighborhood: parsedAddr.neighborhood,
-      customerReference: selectedTutorObj.reference || '',
-      transportNotes: '',
+      customerStreet: prev.transportEnabled && prev.customerStreet ? prev.customerStreet : parsedAddr.street,
+      customerNeighborhood: prev.transportEnabled && prev.customerNeighborhood ? prev.customerNeighborhood : parsedAddr.neighborhood,
+      customerReference: prev.transportEnabled && prev.customerReference ? prev.customerReference : selectedTutorObj.reference || '',
+      transportNotes: prev.transportEnabled ? prev.transportNotes : '',
       saveAddressToCustomer: !hasAddr,
     }));
   }, [openContractModal, selectedTutorObj]);
 
-  // Gera automaticamente o cronograma semanal recorrente (respeitando a quantidade de sessões do pacote, ex: 30 dias = 4 sessões, 90 dias = 12 sessões)
+  // Recalcula a sequência sem misturar exceções de data e horário.
   const regenerateRecurringSchedule = useCallback(
-    (plan: PetPackagePlan | null, startStr: string, dayOfWeek: number, timeStr: string) => {
-      if (!plan || !Array.isArray(plan.items) || plan.items.length === 0) {
-        setScheduledSessions([]);
-        return;
-      }
-      // Expande a fila de sessões do plano
-      const expandedServiceIds: string[] = [];
-      for (const item of plan.items) {
-        for (let q = 0; q < item.quantity; q++) {
-          expandedServiceIds.push(item.serviceId);
-        }
-      }
-      const totalCount = Math.min(24, expandedServiceIds.length);
-      const baseDate = startStr ? new Date(`${startStr}T12:00:00`) : new Date();
-      if (Number.isNaN(baseDate.getTime())) return;
-
-      // Encontra a primeira ocorrência do dia da semana escolhido a partir da data de início
-      const currentDow = baseDate.getDay();
-      const daysUntilFirst = (dayOfWeek - currentDow + 7) % 7;
-      const firstSessionDate = new Date(baseDate);
-      firstSessionDate.setDate(firstSessionDate.getDate() + daysUntilFirst);
-
-      const now = new Date();
-      const todayYMD = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-
-      setScheduledSessions(prev => {
-        const generated: Array<{
-          date: string;
-          time: string;
-          serviceId: string;
-          customEdited?: boolean;
-          completed?: boolean;
-          stageOperators?: { bathing?: string; grooming?: string; finishing?: string };
-        }> = [];
-        for (let i = 0; i < totalCount; i++) {
-          const existing = prev[i];
-          if (existing?.customEdited && existing.date) {
-            generated.push(existing);
-            continue;
-          }
-          const d = new Date(firstSessionDate);
-          d.setDate(d.getDate() + i * 7);
-          const yyyy = d.getFullYear();
-          const mm = String(d.getMonth() + 1).padStart(2, '0');
-          const dd = String(d.getDate()).padStart(2, '0');
-          const dateYMD = `${yyyy}-${mm}-${dd}`;
-          const isPast = dateYMD < todayYMD;
-          generated.push({
-            date: dateYMD,
-            time: timeStr || '15:00',
-            serviceId: expandedServiceIds[i] || plan.items[0].serviceId,
-            customEdited: false,
-            completed: isPast,
-            stageOperators: {
-              bathing: defaultPastOperators.bathing,
-              grooming: defaultPastOperators.grooming,
-              finishing: defaultPastOperators.finishing,
-            },
-          });
-        }
-        return generated;
-      });
+    (plan: PetPackagePlan | null, firstDate: string, dayOfWeek: number, timeStr: string, intervalDays: number) => {
+      setScheduledSessions(previous => generateRecurringSessions({
+        plan,
+        firstDate,
+        weekday: dayOfWeek,
+        time: timeStr,
+        intervalDays,
+        previous,
+        defaultPastOperators,
+      }));
     },
     [defaultPastOperators],
   );
+
+  const clearCustomScheduleDates = () => {
+    setScheduledSessions(previous => previous.map(session => ({ ...session, customDate: false })));
+    setPerPetOverrides(previous => Object.fromEntries(
+      Object.entries(previous).map(([petId, rows]) => [petId, Object.fromEntries(
+        Object.entries(rows).map(([index, { date: _date, ...rest }]) => [index, rest]),
+      )]),
+    ));
+  };
+
+  const applyFixedTimeToAll = () => {
+    setScheduledSessions(previous => generateRecurringSessions({
+      plan: selectedPlanObj,
+      firstDate: contractForm.firstSessionDate,
+      weekday: contractForm.fixedDayOfWeek,
+      time: contractForm.fixedTime,
+      intervalDays: contractForm.intervalDays,
+      previous: previous.map(session => ({ ...session, customTime: false })),
+      defaultPastOperators,
+    }));
+    setPerPetOverrides(previous => Object.fromEntries(
+      Object.entries(previous).map(([petId, rows]) => [petId, Object.fromEntries(
+        Object.entries(rows).map(([index, { time: _time, ...rest }]) => [index, rest]),
+      )]),
+    ));
+  };
+
+  const closeContractModal = () => {
+    setOpenContractModal(false);
+    setScheduledSessions([]);
+    setPerPetOverrides({});
+    setRenewalHint(null);
+  };
+
+  const resetPastOperators = () => {
+    const bathing = operators.find(item => (item.jobTitle || '').toLowerCase().includes('banh')) || operators[0];
+    const grooming = operators.find(item => (item.jobTitle || '').toLowerCase().includes('tosa')) || operators[0];
+    setDefaultPastOperators({
+      bathing: bathing?.id || '',
+      grooming: grooming?.id || '',
+      finishing: bathing?.id || '',
+    });
+  };
 
   useEffect(() => {
     if (!openContractModal || !selectedPlanObj) return;
     regenerateRecurringSchedule(
       selectedPlanObj,
-      contractForm.startDate,
+      contractForm.firstSessionDate,
       contractForm.fixedDayOfWeek,
       contractForm.fixedTime,
+      contractForm.intervalDays,
     );
   }, [
     openContractModal,
     selectedPlanObj,
-    contractForm.startDate,
+    contractForm.firstSessionDate,
     contractForm.fixedDayOfWeek,
     contractForm.fixedTime,
+    contractForm.intervalDays,
     regenerateRecurringSchedule,
   ]);
 
@@ -664,8 +677,12 @@ export default function PetshopPackagesPage() {
     let active = 0;
     let completed = 0;
     let pending = 0;
+    let paid = 0;
     let expired = 0;
     contracts.forEach(c => {
+      if (c.status !== 'cancelled') {
+        if (c.paymentStatus === 'paid') paid += 1;
+      }
       if (isContractExpired(c)) {
         expired += 1;
       } else if (c.status === 'completed') {
@@ -677,7 +694,7 @@ export default function PetshopPackagesPage() {
         pending += 1;
       }
     });
-    return { all: contracts.length, active, completed, pending, expired };
+    return { all: contracts.length, active, completed, pending, paid, expired };
   }, [contracts, isContractExpired]);
 
   const contractServiceOptions = useMemo(() => {
@@ -700,6 +717,8 @@ export default function PetshopPackagesPage() {
         if (c.status !== 'active' || expired) return false;
       } else if (statusFilter === 'pending_payment') {
         if (c.paymentStatus !== 'pending' || c.status === 'cancelled') return false;
+      } else if (statusFilter === 'paid') {
+        if (c.paymentStatus !== 'paid' || c.status === 'cancelled') return false;
       } else if (statusFilter === 'expired') {
         if (!expired) return false;
       } else if (statusFilter !== 'all' && c.status !== statusFilter) {
@@ -791,7 +810,8 @@ export default function PetshopPackagesPage() {
   }, [groupedContractEntries, groupedSafePage, pageSize]);
 
   const openContractDetailsModal = useCallback(
-    (contract: CustomerPetPackage, groupMembers?: CustomerPetPackage[]) => {
+    async (contract: CustomerPetPackage, groupMembers?: CustomerPetPackage[]) => {
+      const requestId = ++contractOpenRequestRef.current;
       const siblings =
         groupMembers && groupMembers.length > 1
           ? groupMembers
@@ -799,8 +819,16 @@ export default function PetshopPackagesPage() {
             ? contracts.filter(c => c.packageGroup?.id === contract.packageGroup?.id)
             : [contract];
       const finalMembers = siblings.length > 0 ? siblings : [contract];
-      setSelectedGroupContracts(finalMembers);
-      setSelectedContract(contract);
+      try {
+        const { data: details } = await api.get<CustomerPetPackage>(`/petshop/packages/contracts/${contract.id}`);
+        if (contractOpenRequestRef.current !== requestId) return;
+        setSelectedGroupContracts(finalMembers.map(member => member.id === details.id ? details : member));
+        setSelectedContract(details);
+      } catch {
+        if (contractOpenRequestRef.current === requestId) {
+          toast.error('Não foi possível abrir os detalhes do pacote. Tente novamente.');
+        }
+      }
     },
     [contracts],
   );
@@ -896,6 +924,9 @@ export default function PetshopPackagesPage() {
       return;
     }
 
+    setScheduledSessions([]);
+    setRenewalHint(null);
+    resetPastOperators();
     setContractForm({
       customerId: '',
       petId: '',
@@ -907,7 +938,9 @@ export default function PetshopPackagesPage() {
       customPrice: String(Number(plan.basePrice)),
       discountAmount: '0',
       validityDays: plan.validityDays,
-      startDate: new Date().toISOString().slice(0, 10),
+      startDate: localYmd(),
+      firstSessionDate: localYmd(),
+      intervalDays: inferRecurrenceDays(plan),
       billingMode: 'paid',
       paymentMethod: 'pix',
       notes: '',
@@ -933,7 +966,7 @@ export default function PetshopPackagesPage() {
     setOpenContractModal(true);
   };
 
-  const handleRenewContract = (op: any) => {
+  const handleRenewContract = async (op: any) => {
     const petObj = pets.find(p => p.id === op.pet?.id) || op.pet;
     const tutorId = op.customer?.id || petObj?.customerId || '';
     const tutorObj = tutors.find(t => t.id === tutorId) || op.customer;
@@ -954,47 +987,73 @@ export default function PetshopPackagesPage() {
     const coatType = petObj?.coatType || 'short';
     const parsedAddr = parseAddressParts(tutorObj?.address);
     const hasAddr = Boolean(tutorObj?.address && tutorObj.address.trim().length > 0);
+    let previousContract: CustomerPetPackage | null = null;
+    const sourceId = op.contractId || op.id;
+    if (sourceId) {
+      try {
+        previousContract = (await api.get<CustomerPetPackage>(`/petshop/packages/contracts/${sourceId}`)).data;
+      } catch {
+        toast.error('Não foi possível consultar as sessões anteriores. Confira a data antes de renovar.');
+      }
+    }
+    const intervalDays = inferRecurrenceDays(matchedPlan);
+    const lastSession = (previousContract?.scheduledAppointments || [])
+      .filter(session => !['cancelled', 'no_show'].includes(session.status))
+      .sort((a, b) => a.startsAt.localeCompare(b.startsAt))
+      .at(-1);
+    const lastLocal = lastSession ? localDateTimeInput(lastSession.startsAt) : '';
+    const nextAfterLast = lastLocal ? addDaysYmd(lastLocal.slice(0, 10), intervalDays) : localYmd();
+    const earliestNext = [localYmd(), nextAfterLast].sort().at(-1)!;
+    const habitualWeekday = lastLocal ? new Date(`${lastLocal.slice(0, 10)}T12:00:00`).getDay() : 5;
+    const earliestWeekday = new Date(`${earliestNext}T12:00:00`).getDay();
+    const firstSessionDate = lastLocal
+      ? addDaysYmd(earliestNext, (habitualWeekday - earliestWeekday + 7) % 7)
+      : earliestNext;
+    const firstDate = new Date(`${firstSessionDate}T12:00:00`);
+    const previousTransport = previousContract?.transport;
+    const renewalPetIds = petObj?.id
+      ? [petObj.id]
+      : (previousContract?.allowedPetIds || []).filter(id => pets.some(pet => pet.id === id));
+    const sharedRenewal = Boolean(previousContract?.isShared ?? op.isShared);
+    setScheduledSessions([]);
+    setRenewalHint({ lastDate: lastLocal || undefined, nextDate: firstSessionDate, petName: petObj?.name || 'pet' });
+    resetPastOperators();
 
     setContractForm({
       customerId: tutorId,
-      petId: petObj?.id || '',
+      petId: renewalPetIds[0] || '',
       packagePlanId: matchedPlan.id,
-      isShared: Boolean(op.isShared),
+      isShared: sharedRenewal,
       species,
       size,
       coatType,
       customPrice: String(Number(matchedPlan.basePrice || 0)),
       discountAmount: '0',
       validityDays: matchedPlan.validityDays,
-      startDate: new Date().toISOString().slice(0, 10),
+      startDate: localYmd(),
+      firstSessionDate,
+      intervalDays,
       billingMode: 'paid',
       paymentMethod: 'pix',
       notes: `Renovação de pacote (${op.planName || matchedPlan.name})`,
-      transportEnabled: false,
-      transportMode: 'round_trip',
-      transportFee: taxiDefaultFee,
-      customerStreet: parsedAddr.street,
-      customerNeighborhood: parsedAddr.neighborhood,
-      customerReference: tutorObj?.reference || '',
-      transportNotes: '',
+      transportEnabled: Boolean(previousTransport?.enabled),
+      transportMode: (previousTransport?.mode === 'pickup_only' || previousTransport?.mode === 'dropoff_only' ? previousTransport.mode : 'round_trip'),
+      transportFee: String(previousTransport?.fee ?? taxiDefaultFee),
+      customerStreet: previousTransport?.street || parsedAddr.street,
+      customerNeighborhood: previousTransport?.neighborhood || parsedAddr.neighborhood,
+      customerReference: previousTransport?.reference || tutorObj?.reference || '',
+      transportNotes: previousTransport?.notes || '',
       saveAddressToCustomer: !hasAddr,
       scheduleRecurring: true,
-      fixedDayOfWeek: 5,
-      fixedTime: '15:00',
+      fixedDayOfWeek: Number.isNaN(firstDate.getTime()) ? 5 : firstDate.getDay(),
+      fixedTime: lastLocal ? lastLocal.slice(11, 16) : '15:00',
     });
-    setSelectedPetIds(petObj?.id ? [petObj.id] : []);
-    setMultiPetMode(op.isShared ? 'shared' : 'per_pet');
+    setSelectedPetIds(renewalPetIds);
+    setMultiPetMode(sharedRenewal ? 'shared' : 'per_pet');
     setPerPetCustomPrices({});
     setPerPetOverrides({});
     setTutorSearchQuery('');
     setTutorSearchOpen(!tutorId);
-
-    regenerateRecurringSchedule(
-      matchedPlan,
-      new Date().toISOString().slice(0, 10),
-      5,
-      '15:00',
-    );
 
     setOpenContractModal(true);
   };
@@ -1023,6 +1082,10 @@ export default function PetshopPackagesPage() {
     }
     if (contractForm.transportEnabled && !neighborhood) {
       toast.error('Informe o bairro do cliente para o transporte (Táxi Dog).');
+      return;
+    }
+    if (contractForm.scheduleRecurring && scheduledSessions.some(session => session.date && session.date < contractForm.startDate)) {
+      toast.error('Há sessão antes do início da vigência. Ajuste a vigência ou a data da sessão.');
       return;
     }
 
@@ -1129,7 +1192,7 @@ export default function PetshopPackagesPage() {
         );
       }
 
-      setOpenContractModal(false);
+      closeContractModal();
       await loadAll(false);
       if (created?.id) {
         const groupList = Array.isArray(created.groupContracts) && created.groupContracts.length
@@ -1171,6 +1234,66 @@ export default function PetshopPackagesPage() {
     setReceiptTarget(null);
     setReceiptDiscountPin('');
     setReceiptDiscountPinInput('');
+  };
+
+  const openReverseContractPayment = (contract: CustomerPetPackage, groupMembers: CustomerPetPackage[] = [contract]) => {
+    const paid = groupMembers.filter(member => member.paymentStatus === 'paid' && member.status !== 'cancelled');
+    if (!paid.length) {
+      toast.info('Este pacote já está pendente de pagamento.');
+      return;
+    }
+    const total = paid.reduce((sum, member) => sum + Math.round(Number(member.finalPrice || 0) * 100), 0) / 100;
+    setReverseContractReason('');
+    setReverseContractTarget({
+      contractId: contract.id,
+      customerName: contract.customer?.name || 'Tutor',
+      description: `${contract.planNameSnapshot}${groupMembers.length > 1 ? ` · ${paid.length} pet(s)` : contract.pet?.name ? ` · ${contract.pet.name}` : ''}`,
+      total,
+      isGroup: groupMembers.length > 1,
+      hasSale: paid.some(member => Boolean((member as any).saleId)),
+    });
+  };
+
+  const handleReverseContractPayment = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!reverseContractTarget || submittingReverseContract) return;
+    const trimmed = reverseContractReason.trim();
+    if (trimmed.length < 3) {
+      toast.error('Informe o motivo do estorno (mínimo 3 caracteres).');
+      return;
+    }
+    setSubmittingReverseContract(true);
+    try {
+      const { data } = await api.post<CustomerPetPackage>(
+        `/petshop/packages/contracts/${reverseContractTarget.contractId}/reverse-payment`,
+        {
+          reason: trimmed,
+          operatorId: operator?.id,
+          operatorName: operator?.name,
+        },
+      );
+      toast.success('Pagamento estornado! O pacote voltou para Pendente Caixa.');
+      if (selectedContract) {
+        setSelectedContract(prev => (prev?.id === data.id ? data : prev));
+        if (selectedGroupContracts.length > 1) {
+          setSelectedGroupContracts(curr =>
+            curr.map(member => ({
+              ...member,
+              paymentStatus: 'pending',
+              paymentMethod: 'comanda',
+              receipt: null,
+            })),
+          );
+        }
+      }
+      setReverseContractTarget(null);
+      setReverseContractReason('');
+      loadAll(false);
+    } catch (err: any) {
+      toast.error(err.response?.data?.message || 'Não foi possível estornar o pagamento do pacote.');
+    } finally {
+      setSubmittingReverseContract(false);
+    }
   };
 
   const applyReceiptDiscount = async () => {
@@ -1666,6 +1789,7 @@ export default function PetshopPackagesPage() {
                   <option value="all">Todos</option>
                   <option value="active">Ativos</option>
                   <option value="pending_payment">Pendentes</option>
+                  <option value="paid">Pagos</option>
                   <option value="completed">Concluídos</option>
                   <option value="expired">Vencidos</option>
                   <option value="cancelled">Cancelados</option>
@@ -1713,6 +1837,7 @@ export default function PetshopPackagesPage() {
                 { key: 'active', label: `Ativos (${contractCounts.active})` },
                 { key: 'completed', label: `Concluídos (${contractCounts.completed})` },
                 { key: 'pending_payment', label: `Pendentes (${contractCounts.pending})` },
+                { key: 'paid', label: `Pagos (${contractCounts.paid})` },
                 { key: 'expired', label: `Vencidos (${contractCounts.expired})` },
               ].map(pill => (
                 <button
@@ -1728,6 +1853,20 @@ export default function PetshopPackagesPage() {
                   {pill.label}
                 </button>
               ))}
+              {(search.trim() || statusFilter !== 'all' || serviceFilter !== 'all' || sizeFilter !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch('');
+                    setStatusFilter('all');
+                    setServiceFilter('all');
+                    setSizeFilter('all');
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 px-2.5 py-1.5 text-[11px] font-bold text-teal-800 hover:bg-teal-100 transition cursor-pointer whitespace-nowrap"
+                >
+                  <RotateCcw size={11} aria-hidden="true" /> Limpar
+                </button>
+              )}
             </div>
 
             {/* Botões de Alternância Grid / Lista */}
@@ -2019,7 +2158,7 @@ export default function PetshopPackagesPage() {
                                       <History size={14} />
                                       <span>Histórico, Extrato & Estorno</span>
                                     </button>
-                                  {isPendingPayment && (
+                                  {isPendingPayment ? (
                                     <button
                                       type="button"
                                       onClick={() => {
@@ -2031,6 +2170,18 @@ export default function PetshopPackagesPage() {
                                       <CheckCircle2 size={14} />
                                       <span>{isGroup ? 'Confirmar Recebimento (Grupo)' : 'Confirmar Recebimento'}</span>
                                     </button>
+                                  ) : !isRestrictedStaff && contract.status !== 'cancelled' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenMenuId(null);
+                                        openReverseContractPayment(contract, members);
+                                      }}
+                                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-amber-800 hover:bg-amber-50 cursor-pointer"
+                                    >
+                                      <RotateCcw size={14} />
+                                      <span>{isGroup ? 'Voltar p/ Pendente (Grupo)' : 'Voltar p/ Pendente'}</span>
+                                    </button>
                                   )}
                                   {(isLowBalance || expired || contract.status === 'completed') && (
                                     <button
@@ -2038,10 +2189,12 @@ export default function PetshopPackagesPage() {
                                       onClick={() => {
                                         setOpenMenuId(null);
                                         handleRenewContract({
+                                          contractId: contract.id,
                                           customer: contract.customer,
                                           pet: contract.pet,
                                           packagePlanId: contract.packagePlanId,
                                           planName: contract.planNameSnapshot,
+                                          isShared: contract.isShared,
                                         });
                                       }}
                                       className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-amber-800 hover:bg-amber-50 cursor-pointer"
@@ -2226,6 +2379,16 @@ export default function PetshopPackagesPage() {
                             >
                               Agendar Sessão
                               <ArrowRight size={13} />
+                            </button>
+                          )}
+                          {!isPendingPayment && !isRestrictedStaff && contract.status !== 'cancelled' && (
+                            <button
+                              type="button"
+                              onClick={() => openReverseContractPayment(contract, members)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 cursor-pointer"
+                            >
+                              <RotateCcw size={13} />
+                              Voltar p/ Pendente
                             </button>
                           )}
                           <button
@@ -2760,8 +2923,8 @@ export default function PetshopPackagesPage() {
          ===================================================================== */}
       {openContractModal && (
         <Modal
-          title="Contratar Pacote para Cliente"
-          onClose={() => setOpenContractModal(false)}
+          title={renewalHint ? `Renovar pacote · ${renewalHint.petName}` : 'Contratar Pacote para Cliente'}
+          onClose={closeContractModal}
         >
           <form onSubmit={handleSubmitContract} className="space-y-4">
             {/* Seleção de Tutor com Busca Rápida por Nome ou Telefone */}
@@ -3112,7 +3275,10 @@ export default function PetshopPackagesPage() {
                     packagePlanId: e.target.value,
                     validityDays: p?.validityDays || prev.validityDays,
                     isShared: p?.allowSharedPets ? prev.isShared : false,
+                    intervalDays: inferRecurrenceDays(p),
                   }));
+                  setScheduledSessions([]);
+                  setPerPetOverrides({});
                   if (selectedPetsList.length >= 2) {
                     recalcAllPerPetPricesFromPlan(p, selectedPetsList);
                   }
@@ -3289,7 +3455,7 @@ export default function PetshopPackagesPage() {
               })()}
             </div>
 
-            {/* Agendamento Recorrente Semanal com Exceções por Semana e Clonagem Multi-Pet */}
+            {/* Agendamento recorrente com exceções por sessão e clonagem multi-pet */}
             {(selectedPetIds.length > 0 || contractForm.petId) && (
               <div className="rounded-xl border border-teal-200 bg-teal-50/40 p-3.5 space-y-3">
                 <div className="flex items-center justify-between gap-2">
@@ -3337,7 +3503,8 @@ export default function PetshopPackagesPage() {
                               next.push({
                                 ...baseRow,
                                 petId: pid,
-                                customEdited: true,
+                                customDate: true,
+                                customTime: true,
                               });
                               slotIdx += 1;
                             }
@@ -3413,23 +3580,28 @@ export default function PetshopPackagesPage() {
 
                 {contractForm.scheduleRecurring && (
                   <div className="space-y-3 pt-1">
-                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                    {renewalHint?.lastDate && (
+                      <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-950">
+                        <strong>Horário do pacote anterior:</strong> última sessão em {renewalHint.lastDate.slice(8, 10)}/{renewalHint.lastDate.slice(5, 7)} às {renewalHint.lastDate.slice(11, 16)}. Próxima data sugerida: {renewalHint.nextDate.slice(8, 10)}/{renewalHint.nextDate.slice(5, 7)}.
+                      </div>
+                    )}
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                       <div>
                         <label className="mb-1 block text-[11px] font-semibold text-teal-950">
-                          Data da 1ª Sessão / Início *
+                          Primeira sessão a partir de *
                         </label>
                         <input
                           type="date"
                           required
-                          value={contractForm.startDate}
+                          value={contractForm.firstSessionDate}
                           onChange={e => {
                             const nextStart = e.target.value;
                             const dObj = nextStart ? new Date(`${nextStart}T12:00:00`) : null;
                             const nextDow = dObj && !Number.isNaN(dObj.getTime()) ? dObj.getDay() : contractForm.fixedDayOfWeek;
-                            setScheduledSessions(prev => prev.map(s => ({ ...s, customEdited: false })));
+                            clearCustomScheduleDates();
                             setContractForm(prev => ({
                               ...prev,
-                              startDate: nextStart,
+                              firstSessionDate: nextStart,
                               fixedDayOfWeek: nextDow,
                             }));
                           }}
@@ -3443,7 +3615,7 @@ export default function PetshopPackagesPage() {
                         <select
                           value={contractForm.fixedDayOfWeek}
                           onChange={e => {
-                            setScheduledSessions(prev => prev.map(s => ({ ...s, customEdited: false })));
+                            clearCustomScheduleDates();
                             setContractForm({
                               ...contractForm,
                               fixedDayOfWeek: Number(e.target.value),
@@ -3461,9 +3633,26 @@ export default function PetshopPackagesPage() {
                         </select>
                       </div>
                       <div>
-                        <label className="mb-1 block text-[11px] font-semibold text-teal-950">
-                          Horário Fixo Padrão
-                        </label>
+                        <label className="mb-1 block text-[11px] font-semibold text-teal-950">Frequência *</label>
+                        <select
+                          value={contractForm.intervalDays}
+                          onChange={e => {
+                            clearCustomScheduleDates();
+                            setContractForm(previous => ({ ...previous, intervalDays: Number(e.target.value) }));
+                          }}
+                          className={inputClass}
+                        >
+                          <option value={7}>Semanal · 7 dias</option>
+                          <option value={14}>Quinzenal · 14 dias</option>
+                          <option value={28}>A cada 4 semanas · 28 dias</option>
+                          <option value={30}>A cada 30 dias</option>
+                        </select>
+                      </div>
+                      <div>
+                        <div className="mb-1 flex items-center justify-between gap-1">
+                          <label className="block text-[11px] font-semibold text-teal-950">Horário Fixo Padrão</label>
+                          <button type="button" onClick={applyFixedTimeToAll} className="text-[10px] font-semibold text-teal-800 underline hover:text-teal-950">Aplicar a todas</button>
+                        </div>
                         <input
                           type="time"
                           value={contractForm.fixedTime}
@@ -3477,6 +3666,10 @@ export default function PetshopPackagesPage() {
                         />
                       </div>
                     </div>
+                    <p className="text-[11px] text-teal-900">As datas abaixo seguem a frequência escolhida. Ajustes individuais de horário são preservados ao mudar o horário padrão.</p>
+                    {scheduledSessions.some(session => session.date && session.date < contractForm.startDate) && (
+                      <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">Existe sessão antes do início da vigência. Ajuste uma das datas antes de confirmar.</p>
+                    )}
 
                     {(() => {
                       const now = new Date();
@@ -3625,7 +3818,7 @@ export default function PetshopPackagesPage() {
                             const now = new Date();
                             const todayYMD = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
                             const isPastSession = Boolean(effectiveDate && effectiveDate < todayYMD);
-                            const isModified = Boolean(focusedPetObj ? (ov?.date || ov?.time) : sess.customEdited);
+                            const isModified = Boolean(focusedPetObj ? (ov?.date || ov?.time) : (sess.customDate || sess.customTime));
 
                             return (
                               <div
@@ -3643,7 +3836,7 @@ export default function PetshopPackagesPage() {
                                     <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-teal-700 text-[10px] font-bold text-white">
                                       {idx + 1}ª
                                     </span>
-                                    <span>Semana {idx + 1}</span>
+                                    <span>Sessão {idx + 1}</span>
                                     {weekdayLabel && (
                                       <span className="rounded bg-white px-1.5 py-0.5 text-[10px] uppercase text-teal-800 border border-slate-200">
                                         {weekdayLabel}
@@ -3656,29 +3849,38 @@ export default function PetshopPackagesPage() {
                                       value={effectiveDate}
                                       onChange={e => {
                                         const nextDate = e.target.value;
+                                        if (!nextDate) return;
+                                        const priorDate = idx > 0
+                                          ? (focusedPetObj ? perPetOverrides[focusedPetObj.id]?.[idx - 1]?.date || scheduledSessions[idx - 1].date : scheduledSessions[idx - 1].date)
+                                          : '';
+                                        if (priorDate && nextDate <= priorDate) {
+                                          toast.error('A data deve ser posterior à sessão anterior.');
+                                          return;
+                                        }
                                         const isPastDate = Boolean(nextDate && nextDate < todayYMD);
                                         if (focusedPetObj) {
-                                          setPerPetOverrides(prev => ({
-                                            ...prev,
-                                            [focusedPetObj.id]: {
-                                              ...(prev[focusedPetObj.id] || {}),
-                                              [idx]: {
-                                                ...(prev[focusedPetObj.id]?.[idx] || {}),
-                                                date: nextDate,
-                                                stageOperators: prev[focusedPetObj.id]?.[idx]?.stageOperators || sess.stageOperators || {
-                                                  bathing: defaultPastOperators.bathing,
-                                                  grooming: defaultPastOperators.grooming,
-                                                  finishing: defaultPastOperators.finishing,
-                                                },
-                                              },
-                                            },
-                                          }));
+                                          setPerPetOverrides(prev => {
+                                            const rows = { ...(prev[focusedPetObj.id] || {}) };
+                                            rows[idx] = { ...rows[idx], date: nextDate, stageOperators: rows[idx]?.stageOperators || sess.stageOperators || { ...defaultPastOperators } };
+                                            let preceding = nextDate;
+                                            for (let nextIndex = idx + 1; nextIndex < scheduledSessions.length; nextIndex++) {
+                                              const oldDate = rows[nextIndex]?.date;
+                                              const date = oldDate && oldDate > preceding ? oldDate : addDaysYmd(preceding, contractForm.intervalDays);
+                                              rows[nextIndex] = { ...rows[nextIndex], date };
+                                              preceding = date;
+                                            }
+                                            return { ...prev, [focusedPetObj.id]: rows };
+                                          });
+                                        } else if (idx === 0) {
+                                          setScheduledSessions(prev => prev.map(session => ({ ...session, customDate: false })));
+                                          setPerPetOverrides({});
+                                          setContractForm(prev => ({ ...prev, firstSessionDate: nextDate, fixedDayOfWeek: new Date(`${nextDate}T12:00:00`).getDay() }));
                                         } else {
                                           const next = [...scheduledSessions];
                                           next[idx] = {
                                             ...next[idx],
                                             date: nextDate,
-                                            customEdited: true,
+                                            customDate: true,
                                             completed: isPastDate,
                                             stageOperators: next[idx].stageOperators || {
                                               bathing: defaultPastOperators.bathing,
@@ -3686,10 +3888,15 @@ export default function PetshopPackagesPage() {
                                               finishing: defaultPastOperators.finishing,
                                             },
                                           };
-                                          setScheduledSessions(next);
-                                        }
-                                        if (idx === 0 && nextDate && nextDate < contractForm.startDate) {
-                                          setContractForm(prev => ({ ...prev, startDate: nextDate }));
+                                          setScheduledSessions(generateRecurringSessions({
+                                            plan: selectedPlanObj,
+                                            firstDate: contractForm.firstSessionDate,
+                                            weekday: contractForm.fixedDayOfWeek,
+                                            time: contractForm.fixedTime,
+                                            intervalDays: contractForm.intervalDays,
+                                            previous: next,
+                                            defaultPastOperators,
+                                          }));
                                         }
                                       }}
                                       className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium"
@@ -3717,7 +3924,7 @@ export default function PetshopPackagesPage() {
                                           next[idx] = {
                                             ...next[idx],
                                             time: nextTime,
-                                            customEdited: true,
+                                            customTime: true,
                                           };
                                           setScheduledSessions(next);
                                         }
@@ -3739,7 +3946,6 @@ export default function PetshopPackagesPage() {
                                         next[idx] = {
                                           ...next[idx],
                                           petId: e.target.value,
-                                          customEdited: true,
                                         };
                                         setScheduledSessions(next);
                                       }}
@@ -3935,6 +4141,7 @@ export default function PetshopPackagesPage() {
                   onChange={e => setContractForm({ ...contractForm, startDate: e.target.value })}
                   className={inputClass}
                 />
+                <p className="mt-1 text-[11px] text-zinc-500">Data do contrato; não altera as sessões agendadas.</p>
               </div>
               <div>
                 <label className={labelClass}>Faturamento / Recebimento</label>
@@ -3960,7 +4167,7 @@ export default function PetshopPackagesPage() {
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setOpenContractModal(false)}
+                onClick={closeContractModal}
                 className={secondaryButton}
               >
                 Cancelar
@@ -3983,7 +4190,8 @@ export default function PetshopPackagesPage() {
             exchangeTarget ||
             pendingPayment ||
             rescheduleModalAppointment ||
-            showCancelConfirm,
+            showCancelConfirm ||
+            reverseContractTarget,
           )}
           maxWidth="sm:max-w-3xl"
           title={
@@ -4069,7 +4277,7 @@ export default function PetshopPackagesPage() {
                               key={member.id}
                               type="button"
                               onClick={() => {
-                                setSelectedContract(member);
+                                void openContractDetailsModal(member, selectedGroupContracts);
                                 setEditingAppointmentId(null);
                                 setRefundTargetItem(null);
                                 setShowCancelConfirm(false);
@@ -4138,7 +4346,7 @@ export default function PetshopPackagesPage() {
                               Pacote {money(contractPackageBase)} − Desc. {money(contractDiscount)}
                             </p>
                           ) : null}
-                          {(selectedContract.paymentStatus === 'pending' || selectedGroupContracts.some(member => member.paymentStatus === 'pending')) && (
+                          {(selectedContract.paymentStatus === 'pending' || selectedGroupContracts.some(member => member.paymentStatus === 'pending')) ? (
                             <button
                               type="button"
                               onClick={() => openReceiptPayment(selectedContract, selectedGroupContracts.length > 1 ? selectedGroupContracts : [selectedContract])}
@@ -4146,6 +4354,15 @@ export default function PetshopPackagesPage() {
                             >
                               <CheckCircle2 size={12} />{' '}
                               {isGroupModal ? 'Confirmar Recebimento (Grupo)' : 'Confirmar Recebimento'}
+                            </button>
+                          ) : !isRestrictedStaff && selectedContract.status !== 'cancelled' && !selectedContract.receipt && (
+                            <button
+                              type="button"
+                              onClick={() => openReverseContractPayment(selectedContract, selectedGroupContracts.length > 1 ? selectedGroupContracts : [selectedContract])}
+                              className="mt-1.5 inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                            >
+                              <RotateCcw size={12} />
+                              {selectedGroupContracts.length > 1 ? 'Voltar p/ Pendente (Grupo)' : 'Voltar p/ Pendente'}
                             </button>
                           )}
                         </div>
@@ -4236,13 +4453,23 @@ export default function PetshopPackagesPage() {
                     </div>
                   </div>
                 </div>
-                <div className="shrink-0 border-t border-emerald-200/80 pt-2 text-left sm:border-l sm:border-t-0 sm:pl-4 sm:pt-0 sm:text-right">
-                  <strong className="text-lg font-extrabold text-emerald-700 tabular-nums">
+                <div className="shrink-0 border-t border-emerald-200/80 pt-2 text-left sm:border-l sm:border-t-0 sm:pl-4 sm:pt-0 sm:text-right space-y-1.5">
+                  <strong className="block text-lg font-extrabold text-emerald-700 tabular-nums">
                     {money(
                       selectedContract.receipt.payments.reduce((sum, p) => sum + Number(p.amount || 0), 0) ||
                         selectedContract.finalPrice,
                     )}
                   </strong>
+                  {!isRestrictedStaff && selectedContract.status !== 'cancelled' && selectedContract.paymentStatus === 'paid' && (
+                    <button
+                      type="button"
+                      onClick={() => openReverseContractPayment(selectedContract, selectedGroupContracts.length > 1 ? selectedGroupContracts : [selectedContract])}
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-50 cursor-pointer"
+                    >
+                      <RotateCcw size={12} aria-hidden="true" />
+                      {selectedGroupContracts.length > 1 ? 'Voltar p/ Pendente (Grupo)' : 'Voltar p/ Pendente'}
+                    </button>
+                  )}
                 </div>
               </section>
             )}
@@ -4305,7 +4532,7 @@ export default function PetshopPackagesPage() {
                 <Calendar size={16} className="text-teal-700" aria-hidden="true" />
                 <span>Sessões na agenda</span>
               </h4>
-              {loadingContractDetails ? (
+              {loadingContractDetails && (!selectedContract.scheduledAppointments || selectedContract.scheduledAppointments.length === 0) ? (
                 <p className="rounded-xl border border-zinc-200 p-3 text-xs text-zinc-500">
                   Carregando datas das sessões...
                 </p>
@@ -4571,6 +4798,62 @@ export default function PetshopPackagesPage() {
                           )}
                         </div>
 
+                        {(appointment.editablePriceItems || []).length > 0 && (
+                          <div className="rounded-xl border border-amber-200/80 bg-amber-50/40 px-3 py-2 space-y-1.5">
+                            <p className="text-[11px] font-bold uppercase tracking-wide text-amber-900">
+                              Adicionais & diferenças lançados nesta sessão
+                            </p>
+                            <div className="space-y-1.5">
+                              {(appointment.editablePriceItems || []).map(item => (
+                                <div
+                                  key={item.id}
+                                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200/70 bg-white px-2.5 py-1.5 text-xs"
+                                >
+                                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                    <span className="font-semibold text-zinc-800">
+                                      {formatSwapText(item.nameSnapshot)}
+                                    </span>
+                                    <span
+                                      className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${
+                                        item.isBundledIntoPackage
+                                          ? 'border-indigo-200 bg-indigo-50 text-indigo-800'
+                                          : 'border-zinc-200 bg-zinc-50 text-zinc-700'
+                                      }`}
+                                    >
+                                      {item.isBundledIntoPackage ? 'Somado ao pacote' : 'Cobrança avulsa'}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <span className="font-bold tabular-nums text-zinc-900">
+                                      {money(item.isBundledIntoPackage ? item.coveredAmount : item.priceSnapshot)}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setEditPriceTarget({
+                                          appointmentId: appointment.id,
+                                          serviceRowId: item.id,
+                                          serviceName: formatSwapText(item.nameSnapshot),
+                                          petName: appointment.pet.name,
+                                          currentAmount: item.isBundledIntoPackage
+                                            ? item.coveredAmount
+                                            : item.priceSnapshot,
+                                          isBundledIntoPackage: item.isBundledIntoPackage,
+                                          packageName: selectedContract.planNameSnapshot,
+                                        })
+                                      }
+                                      className="inline-flex min-h-7 items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 transition cursor-pointer"
+                                      aria-label={`Editar valor de ${formatSwapText(item.nameSnapshot)}`}
+                                    >
+                                      <Pencil size={11} aria-hidden="true" /> Editar valor
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
                         {historyList.length > 0 && (
                           <div className="rounded-xl border border-zinc-200/90 bg-zinc-50/75 overflow-hidden">
                             <button
@@ -4607,6 +4890,8 @@ export default function PetshopPackagesPage() {
                                       ? 'bg-amber-500'
                                       : h.kind === 'service_swapped'
                                       ? 'bg-indigo-600'
+                                      : h.kind === 'service_value_updated'
+                                      ? 'bg-amber-500'
                                       : h.kind === 'service_added'
                                       ? 'bg-sky-600'
                                       : 'bg-emerald-600';
@@ -4621,6 +4906,9 @@ export default function PetshopPackagesPage() {
                                             <div className="flex flex-wrap items-center gap-1.5">
                                               {h.kind === 'service_swapped' && (
                                                 <RefreshCw size={12} className="shrink-0 text-indigo-700" aria-hidden="true" />
+                                              )}
+                                              {h.kind === 'service_value_updated' && (
+                                                <Pencil size={12} className="shrink-0 text-amber-700" aria-hidden="true" />
                                               )}
                                               <strong className="font-bold text-zinc-900">{stageLabel}</strong>
                                             </div>
@@ -5032,6 +5320,113 @@ export default function PetshopPackagesPage() {
         }}
       />
 
+      <EditAppointmentServicePriceModal
+        target={editPriceTarget}
+        onClose={() => setEditPriceTarget(null)}
+        onSuccess={async () => {
+          const contractId = selectedContract?.id;
+          setEditPriceTarget(null);
+          if (contractId) {
+            try {
+              const { data } = await api.get<CustomerPetPackage>(`/petshop/packages/contracts/${contractId}`);
+              setSelectedContract(curr => (curr?.id === data.id ? data : curr));
+            } catch {
+              // refresh handled by loadAll below
+            }
+          }
+          void loadAll(false);
+        }}
+      />
+
+      {reverseContractTarget && (
+        <Modal
+          title={reverseContractTarget.isGroup ? 'Estornar pagamento do grupo' : 'Estornar pagamento do pacote'}
+          subtitle={`${reverseContractTarget.customerName} · ${reverseContractTarget.description}`}
+          onClose={() => {
+            if (!submittingReverseContract) {
+              setReverseContractTarget(null);
+              setReverseContractReason('');
+            }
+          }}
+          maxWidth="sm:max-w-lg"
+        >
+          <form onSubmit={handleReverseContractPayment} className="space-y-4">
+            <div className="rounded-xl border border-amber-300 bg-amber-50/90 p-3.5 text-xs leading-5 text-amber-950 space-y-1">
+              <p className="font-bold text-amber-900">
+                Recebimento registrado: {money(reverseContractTarget.total)}
+              </p>
+              <p>
+                Ao confirmar, o pacote volta para <strong>Pendente Caixa</strong> (não cancela os agendamentos já marcados na agenda). Caso o pagamento tenha sido feito no PIX ou cartão, confira a devolução ao tutor.
+              </p>
+              {reverseContractTarget.hasSale && (
+                <p className="font-medium text-amber-900">
+                  A venda vinculada no caixa também será estornada (se houver NFC-e autorizada, cancele antes na Gestão Fiscal).
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="reverse-contract-reason" className={labelClass}>
+                Motivo do estorno para pendente *
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  'Salvo como pago sem querer',
+                  'Forma de pagamento errada',
+                  'Cliente ainda vai pagar depois',
+                ].map(preset => (
+                  <button
+                    key={preset}
+                    type="button"
+                    disabled={submittingReverseContract}
+                    onClick={() => setReverseContractReason(preset)}
+                    className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                      reverseContractReason === preset
+                        ? 'border-amber-600 bg-amber-50 text-amber-900 font-semibold'
+                        : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              <input
+                id="reverse-contract-reason"
+                required
+                autoFocus
+                minLength={3}
+                disabled={submittingReverseContract}
+                value={reverseContractReason}
+                onChange={e => setReverseContractReason(e.target.value)}
+                placeholder="Ex: Salvo como pago sem querer"
+                className={inputClass}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 pt-3">
+              <button
+                type="button"
+                disabled={submittingReverseContract}
+                onClick={() => {
+                  setReverseContractTarget(null);
+                  setReverseContractReason('');
+                }}
+                className={secondaryButton}
+              >
+                Voltar
+              </button>
+              <button
+                type="submit"
+                disabled={submittingReverseContract || reverseContractReason.trim().length < 3}
+                className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
+              >
+                <RotateCcw size={15} aria-hidden="true" />
+                {submittingReverseContract ? 'Estornando...' : 'Voltar para Pendente'}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
       {pendingPayment && (
         <PaymentModal
           isOpen

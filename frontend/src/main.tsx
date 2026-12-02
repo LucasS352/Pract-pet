@@ -1,7 +1,7 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import { Toaster } from 'sonner';
+import { Toaster, toast } from 'sonner';
 
 // Páginas
 import { LoginPage } from './pages/LoginPage';
@@ -78,12 +78,15 @@ import { NetworkStatusBanner } from './components/NetworkStatusBanner';
 import { registerSW } from 'virtual:pwa-register';
 
 const CHUNK_RELOAD_KEY = '7bar_chunk_reload_at';
+let swReloadTriggered = false;
 function triggerSafeReload() {
+  if (swReloadTriggered) return;
   try {
     const last = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY) || '0');
-    if (Date.now() - last < 15_000) return;
+    if (Date.now() - last < 30_000) return;
     sessionStorage.setItem(CHUNK_RELOAD_KEY, String(Date.now()));
   } catch { /* ignore */ }
+  swReloadTriggered = true;
   window.location.reload();
 }
 
@@ -94,9 +97,23 @@ if (typeof window !== 'undefined') {
   });
 }
 
+let swRegistration: ServiceWorkerRegistration | undefined;
+let lastSwUpdateCheckAt = 0;
+
 const updateSW = registerSW({
   onNeedRefresh() {
-    updateSW(true);
+    toast.info('Nova versão disponível', {
+      id: 'petshop-update-available',
+      description: 'Conclua o que estiver fazendo e atualize o sistema.',
+      duration: Infinity,
+      action: { label: 'Atualizar', onClick: () => void updateSW(true) },
+    });
+  },
+  onNeedReload() {
+    triggerSafeReload();
+  },
+  onRegisteredSW(_swUrl, registration) {
+    swRegistration = registration;
   },
   onOfflineReady() {
     console.log('[7bar PWA] App pronto para uso offline!');
@@ -106,15 +123,8 @@ const updateSW = registerSW({
 import { recordTelemetry } from './lib/telemetry';
 
 if ('serviceWorker' in navigator) {
-  let refreshing = false;
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (!refreshing) {
-      refreshing = true;
-      triggerSafeReload();
-    }
-  });
-
   navigator.serviceWorker.ready.then((reg) => {
+    swRegistration = reg;
     const swFileName = reg.active?.scriptURL ? reg.active.scriptURL.split('/').pop() : 'sw.js';
     const swVersionId = `pwa-v1.3.0#${swFileName}`;
     recordTelemetry({
@@ -126,7 +136,10 @@ if ('serviceWorker' in navigator) {
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
-    updateSW();
+    const now = Date.now();
+    if (now - lastSwUpdateCheckAt < 5 * 60_000) return;
+    lastSwUpdateCheckAt = now;
+    void swRegistration?.update().catch(() => {});
   }
 });
 

@@ -175,10 +175,12 @@ export default function PetshopDashboardPage() {
   const [appointmentToCancel, setAppointmentToCancel] = useState<Appointment | null>(null);
   const [appointmentToReschedule, setAppointmentToReschedule] = useState<Appointment | null>(null);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
+  const load = useCallback(async (signal?: AbortSignal, showSpinner = true) => {
     const request = ++loadRequest.current;
-    setError('');
-    setLoading(true);
+    if (showSpinner) {
+      setError('');
+      setLoading(true);
+    }
     try {
       const range = todayRange();
       const [overviewResponse, pendingResponse, appointmentsResponse, operatorsResponse] = await Promise.all([
@@ -193,17 +195,17 @@ export default function PetshopDashboardPage() {
       setAppointments(appointmentsResponse.data || []);
       setOperators(Array.isArray(operatorsResponse.data) ? operatorsResponse.data : []);
     } catch (requestError: any) {
-      if (!signal?.aborted && request === loadRequest.current && requestError?.code !== 'ERR_CANCELED') {
+      if (showSpinner && !signal?.aborted && request === loadRequest.current && requestError?.code !== 'ERR_CANCELED') {
         setError(requestError?.response?.data?.message || 'Não foi possível carregar a operação de hoje.');
       }
     } finally {
-      if (!signal?.aborted && request === loadRequest.current) setLoading(false);
+      if (showSpinner && !signal?.aborted && request === loadRequest.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     const controller = new AbortController();
-    load(controller.signal);
+    load(controller.signal, true);
     return () => controller.abort();
   }, [load]);
 
@@ -211,7 +213,7 @@ export default function PetshopDashboardPage() {
   useEffect(() => { const timer = setInterval(() => refreshClock(n => n + 1), 30000); return () => clearInterval(timer); }, []);
 
   useEffect(() => {
-    const refresh = () => { if (document.visibilityState === 'visible') void load(); };
+    const refresh = () => { if (document.visibilityState === 'visible') void load(undefined, false); };
     const timer = setInterval(refresh, 15000);
     document.addEventListener('visibilitychange', refresh);
     return () => { clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };

@@ -98,6 +98,20 @@ export function receiptNotes(notes: string | null, receipt: PackageReceipt): str
   return JSON.stringify({ ...contractMetadata(notes), receipt });
 }
 
+export function stripReceiptNotes(notes: unknown): string | null {
+  if (!notes) return null;
+  if (typeof notes === 'string' && notes.trim().startsWith('{')) {
+    const meta = { ...contractMetadata(notes) };
+    delete meta.receipt;
+    const keys = Object.keys(meta);
+    if (keys.length === 1 && keys[0] === 'userNotes') {
+      return typeof meta.userNotes === 'string' && meta.userNotes.trim() ? meta.userNotes : null;
+    }
+    return JSON.stringify(meta);
+  }
+  return typeof notes === 'string' ? notes : null;
+}
+
 export function packageReceiptDate(contract: { notes?: string | null; createdAt?: Date | string }): Date | undefined {
   const receivedAt = contractMetadata(contract.notes).receipt?.receivedAt;
   return receivedAt ? new Date(receivedAt) : contract.createdAt ? new Date(contract.createdAt) : undefined;

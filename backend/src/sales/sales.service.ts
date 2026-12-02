@@ -10,6 +10,7 @@ import { lockProducts } from '../prisma/lock-products';
 import { releaseComandaAssets } from '../comandas/service-timer.rules';
 import { assertComandaSnapshot } from './comanda-snapshot';
 import { appointmentLinkFromComanda, chargedServiceIds, claimPetshopCheckout, completePetshopCheckout } from './petshop-checkout';
+import { stripReceiptNotes } from '../petshop/package-receipts';
 import archiver = require('archiver');
 import { MailService } from '../mail/mail.service';
 import { IntegrationsService } from '../integrations/integrations.service';
@@ -1613,7 +1614,15 @@ export class SalesService {
         }
       });
 
-      const petComanda = await tx.comanda.findFirst({ where: { saleId }, include: { items: { where: { status: 'active' }, select: { notes: true } } } });
+      const petComanda = await tx.comanda.findFirst({
+        where: { saleId },
+        include: {
+          items: {
+            where: { status: 'active' },
+            select: { notes: true, productId: true, quantity: true, unitPrice: true, totalPrice: true, kdsStatus: true, stockDeducted: true },
+          },
+        },
+      });
       const petLink = appointmentLinkFromComanda(petComanda?.notes);
       if (petLink) {
         if (!petLink.isAddon) {
@@ -1651,6 +1660,88 @@ export class SalesService {
                 at: new Date().toISOString(), saleId, serviceIds, reason },
             ],
           } });
+        }
+      }
+
+      if (!petLink && typeof tx.customerPetPackage?.findMany === 'function') {
+        let pkgIds: string[] = [];
+        if (petComanda?.notes?.startsWith('PKG1:')) {
+          try {
+            const parsedPkg = JSON.parse(petComanda.notes.slice(5));
+            if (Array.isArray(parsedPkg.g) && parsedPkg.g.length) {
+              pkgIds = parsedPkg.g.filter((x: any) => typeof x === 'string' && x);
+            } else if (parsedPkg.c) {
+              pkgIds = [String(parsedPkg.c)];
+            }
+          } catch {}
+        }
+        const linkedPackages = await tx.customerPetPackage.findMany({
+          where: {
+            OR: [
+              { saleId },
+              ...(pkgIds.length > 0 ? [{ id: { in: pkgIds } }] : []),
+            ],
+            status: { not: 'cancelled' },
+            paymentStatus: 'paid',
+          },
+          include: { items: true },
+        });
+        if (linkedPackages.length > 0) {
+          let reopenedComandaId: string | null = null;
+          if (petComanda && petComanda.items?.length && typeof tx.comanda?.create === 'function') {
+            const pkgSum = Number(linkedPackages.reduce((sum: number, p: any) => sum + Number(p.finalPrice || 0), 0).toFixed(2));
+            const nextCmd = await tx.comanda.create({
+              data: {
+                number: petComanda.number || `Pacote #${String(linkedPackages[0].id).slice(0, 4).toUpperCase()}`,
+                customerName: petComanda.customerName || null,
+                notes: petComanda.notes || `PKG1:${JSON.stringify({ v: 1, c: linkedPackages[0].id })}`,
+                status: 'waiting_payment',
+                total: new Prisma.Decimal(pkgSum > 0 ? pkgSum : Number(petComanda.total || 0)),
+                items: {
+                  create: petComanda.items.map((it: any) => ({
+                    productId: it.productId,
+                    quantity: it.quantity,
+                    unitPrice: it.unitPrice,
+                    totalPrice: it.totalPrice,
+                    notes: it.notes || null,
+                    stockDeducted: it.stockDeducted ?? true,
+                    kdsStatus: it.kdsStatus || 'READY',
+                  })),
+                },
+              },
+            });
+            reopenedComandaId = nextCmd?.id || null;
+          }
+          for (const pkg of linkedPackages) {
+            await tx.customerPetPackage.update({
+              where: { id: pkg.id },
+              data: {
+                paymentStatus: 'pending',
+                paymentMethod: 'comanda',
+                saleId: null,
+                ...(reopenedComandaId ? { comandaId: reopenedComandaId } : {}),
+                notes: stripReceiptNotes(pkg.notes),
+              },
+            });
+            const firstItem = pkg.items?.[0];
+            if (firstItem && typeof tx.customerPetPackageLedger?.create === 'function') {
+              await tx.customerPetPackageLedger.create({
+                data: {
+                  idempotencyKey: `payrev:${pkg.id}:${saleId}`,
+                  customerPackageId: pkg.id,
+                  customerPackageItemId: firstItem.id,
+                  petId: pkg.petId || null,
+                  eventType: 'PAYMENT_REVERSED',
+                  quantityDelta: 0,
+                  balanceAfter: firstItem.availableQuantity,
+                  usedAfter: firstItem.usedQuantity,
+                  reservedAfter: firstItem.reservedQuantity,
+                  operatorId: this.tenantContext.get().userId || null,
+                  reason: `Venda cancelada (${saleId}): ${reason}`,
+                },
+              });
+            }
+          }
         }
       }
 

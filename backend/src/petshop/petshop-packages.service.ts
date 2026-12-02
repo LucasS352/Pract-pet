@@ -13,10 +13,11 @@ import { TenantConnectionManager } from '../prisma/tenant-prisma.service';
 import { TenantContextService } from '../prisma/tenant-context.service';
 import { HeartPrismaService } from '../prisma/heart-prisma.service';
 import { hasTaxiDropoff, hasTaxiPickup, parseAppointmentTransport, type TaxiMode } from './petshop-transport';
-import { allocatePackageDiscount, allocatePackagePayments, contractMetadata, moneyCents, normalizePackagePayments, packageReceivedAmount, receiptNotes } from './package-receipts';
+import { allocatePackageDiscount, allocatePackagePayments, contractMetadata, moneyCents, normalizePackagePayments, packageReceivedAmount, receiptNotes, stripReceiptNotes } from './package-receipts';
 import { readTaxiDefaultFee } from './taxi-default-fee';
 import { PetshopCommissionsService } from './petshop-commissions.service';
 import { PetshopPricingService } from './petshop-pricing.service';
+import { SalesService } from '../sales/sales.service';
 import {
   buildPastSessionStageHistory,
   enrichAppointmentHistory,
@@ -72,6 +73,7 @@ export class PetshopPackagesService {
     @Optional() private readonly commissions?: PetshopCommissionsService,
     @Optional() private readonly pricing?: PetshopPricingService,
     @Optional() private readonly heart?: HeartPrismaService,
+    @Optional() private readonly sales?: SalesService,
   ) {}
 
   private async prisma() {
@@ -729,7 +731,21 @@ export class PetshopPackagesService {
       orderBy: { startsAt: 'asc' },
     });
     const pendingByAppointment = new Map<string, { pendingUpgradeTotal: number; pendingExtraTotal: number }>();
+    const editablePriceItemsByAppointment = new Map<
+      string,
+      Array<{
+        id: string;
+        serviceId: string | null;
+        nameSnapshot: string;
+        priceSnapshot: number;
+        coveredAmount: number;
+        isBundledIntoPackage: boolean;
+      }>
+    >();
     const aptIds = (Array.isArray(rawScheduledAppointments) ? rawScheduledAppointments : []).map((a: any) => a.id).filter(Boolean);
+    const statusByAptId = new Map<string, string>(
+      (Array.isArray(rawScheduledAppointments) ? rawScheduledAppointments : []).map((a: any) => [a.id, a.status]),
+    );
     if (aptIds.length > 0 && typeof prisma.petAppointmentService?.findMany === 'function') {
       const unpaidRows = await prisma.petAppointmentService.findMany({
         where: {
@@ -739,14 +755,44 @@ export class PetshopPackagesService {
           coverageStatus: { notIn: ['reserved', 'consumed'] },
         },
         select: {
+          id: true,
           appointmentId: true,
           serviceId: true,
+          nameSnapshot: true,
+          isCombo: true,
           priceSnapshot: true,
           coveredAmount: true,
+          customerPackageId: true,
         },
       });
       for (const row of unpaidRows) {
-        const net = Math.max(0, Number(row.priceSnapshot || 0) - Number(row.coveredAmount || 0));
+        const priceNum = Math.round(Math.max(0, Number(row.priceSnapshot || 0)) * 100) / 100;
+        const coveredNum = Math.round(Math.max(0, Number(row.coveredAmount || 0)) * 100) / 100;
+        const aptStatus = statusByAptId.get(row.appointmentId) || '';
+        const isBundledToThisContract =
+          Boolean(row.customerPackageId) &&
+          row.customerPackageId === id &&
+          coveredNum > 0 &&
+          coveredNum >= priceNum - 0.009;
+        if (
+          !row.isCombo &&
+          !['cancelled', 'no_show'].includes(aptStatus) &&
+          ((isBundledToThisContract && contract.status === 'active' && contract.paymentStatus === 'pending') ||
+            (coveredNum <= 0 && !['delivered'].includes(aptStatus)))
+        ) {
+          const list = editablePriceItemsByAppointment.get(row.appointmentId) || [];
+          list.push({
+            id: row.id,
+            serviceId: row.serviceId || null,
+            nameSnapshot: row.nameSnapshot,
+            priceSnapshot: priceNum,
+            coveredAmount: coveredNum,
+            isBundledIntoPackage: isBundledToThisContract,
+          });
+          editablePriceItemsByAppointment.set(row.appointmentId, list);
+        }
+
+        const net = Math.max(0, priceNum - coveredNum);
         if (net <= 0) continue;
         const curr = pendingByAppointment.get(row.appointmentId) || { pendingUpgradeTotal: 0, pendingExtraTotal: 0 };
         curr.pendingExtraTotal = Math.round((curr.pendingExtraTotal + net) * 100) / 100;
@@ -759,6 +805,7 @@ export class PetshopPackagesService {
     const scheduledAppointments = (Array.isArray(rawScheduledAppointments) ? rawScheduledAppointments : []).map(
       (apt: any) => {
         const pendingInfo = pendingByAppointment.get(apt.id);
+        const editablePriceItems = editablePriceItemsByAppointment.get(apt.id);
         return {
           ...enrichAppointmentHistory(apt, this.pricing),
           ...(pendingInfo
@@ -767,6 +814,7 @@ export class PetshopPackagesService {
                 pendingExtraTotal: pendingInfo.pendingExtraTotal,
               }
             : {}),
+          ...(editablePriceItems?.length ? { editablePriceItems } : {}),
         };
       },
     );
@@ -1357,6 +1405,7 @@ export class PetshopPackagesService {
         if (billingMode === 'comanda' && totalGroupPrice > 0 && createdIds.length > 0) {
           const comanda = await this.createComandaForPackageContract(tx, {
             contractId: createdIds[0],
+            groupContractIds: createdIds,
             planId: plan.id,
             planName: plan.name,
             customerName: customer.name,
@@ -1570,7 +1619,8 @@ export class PetshopPackagesService {
     tx: any,
     params: {
       contractId: string;
-      planId: string;
+      groupContractIds?: string[];
+      planId: string | null;
       planName: string;
       customerName: string;
       petName: string;
@@ -1582,7 +1632,7 @@ export class PetshopPackagesService {
       cat = await tx.category.create({ data: { name: 'Pacotes Pet' } });
     }
 
-    const backingProductId = `pkg-${params.planId}`.slice(0, 36);
+    const backingProductId = `pkg-${params.planId || params.contractId}`.slice(0, 36);
     await tx.product.upsert({
       where: { id: backingProductId },
       update: {
@@ -1605,7 +1655,11 @@ export class PetshopPackagesService {
 
     const shortCode = params.contractId.slice(0, 4).toUpperCase();
     const number = `Pacote: ${params.petName}`.slice(0, 32) + ` #${shortCode}`;
-    const safeNotes = `PKG1:${JSON.stringify({ v: 1, c: params.contractId })}`;
+    const safePayload: Record<string, any> = { v: 1, c: params.contractId };
+    if (Array.isArray(params.groupContractIds) && params.groupContractIds.length > 1) {
+      safePayload.g = params.groupContractIds;
+    }
+    const safeNotes = `PKG1:${JSON.stringify(safePayload)}`;
 
     return tx.comanda.create({
       data: {
@@ -1684,8 +1738,13 @@ export class PetshopPackagesService {
             } : {}),
           }),
         } });
+        const basePaymentKey = `payment:${contract.id}`;
+        const existingPaymentLedger = typeof tx.customerPetPackageLedger?.findUnique === 'function'
+          ? await tx.customerPetPackageLedger.findUnique({ where: { idempotencyKey: basePaymentKey }, select: { id: true } })
+          : null;
         await tx.customerPetPackageLedger.create({ data: {
-          idempotencyKey: `payment:${contract.id}`, customerPackageId: contract.id, customerPackageItemId: item.id,
+          idempotencyKey: existingPaymentLedger ? `${basePaymentKey}:${randomUUID().slice(0, 8)}` : basePaymentKey,
+          customerPackageId: contract.id, customerPackageItemId: item.id,
           eventType: 'PAYMENT_RECEIVED', quantityDelta: 0, balanceAfter: item.availableQuantity,
           usedAfter: item.usedQuantity, reservedAfter: item.reservedQuantity, createdAt: receivedAt,
           reason: 'Recebimento confirmado diretamente no Pet Shop',
@@ -1694,6 +1753,162 @@ export class PetshopPackagesService {
         if (contract.comandaId) await tx.comanda.updateMany({ where: { id: contract.comandaId, status: { in: ['open', 'waiting_payment'] }, saleId: null }, data: { status: 'cancelled' } });
       }
     }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+    return this.getContractById(contractId);
+  }
+
+  async reverseContractPayment(
+    contractId: string,
+    body: { reason?: string },
+    actor?: PackageActor,
+  ) {
+    const reason = String(body?.reason ?? '').trim();
+    if (reason.length < 3) {
+      throw new BadRequestException('Informe o motivo do estorno (mínimo 3 caracteres).');
+    }
+
+    const prisma = await this.prisma();
+    const resolvedActor = await this.resolveActor(prisma, actor);
+    actor = resolvedActor;
+
+    const initial = await prisma.customerPetPackage.findUnique({
+      where: { id: contractId },
+      include: { customer: true, pet: true, items: true },
+    });
+    if (!initial) throw new NotFoundException('Contrato não encontrado.');
+    if (initial.status === 'cancelled') {
+      throw new BadRequestException('Contrato cancelado não permite estorno de pagamento.');
+    }
+
+    const group = contractMetadata(initial.notes).packageGroup;
+    const preMembers = group?.mode === 'per_pet'
+      ? await prisma.customerPetPackage.findMany({
+          where: { customerId: initial.customerId, notes: { contains: group.id }, status: { not: 'cancelled' } },
+          orderBy: { id: 'asc' },
+          include: { customer: true, pet: true, items: true },
+        })
+      : [initial];
+
+    const initiallyPaid = preMembers.filter((m: any) => m.paymentStatus === 'paid');
+    if (!initiallyPaid.length) {
+      throw new BadRequestException('Este contrato já está pendente de pagamento.');
+    }
+
+    // Se houve venda concluída via Caixa/PDV, valida NFC-e e cancela a venda antes de reabrir o contrato.
+    const saleIds = [...new Set(initiallyPaid.map((m: any) => m.saleId).filter(Boolean))] as string[];
+    for (const saleId of saleIds) {
+      const sale = typeof prisma.sale?.findUnique === 'function'
+        ? await prisma.sale.findUnique({ where: { id: saleId }, select: { id: true, status: true, nfceStatus: true } })
+        : null;
+      if (sale?.nfceStatus === 'autorizada') {
+        throw new BadRequestException('A NFC-e autorizada precisa ser cancelada na Gestão Fiscal antes do estorno do pacote.');
+      }
+      if (sale && sale.status === 'completed') {
+        if (!this.sales) {
+          throw new ConflictException('Serviço de vendas indisponível para cancelar a venda vinculada.');
+        }
+        await this.sales.cancel(saleId, reason);
+      }
+    }
+
+    await prisma.$transaction(async tx => {
+      if (typeof tx.$queryRaw === 'function') {
+        await tx.$queryRaw(Prisma.sql`SELECT id FROM customers WHERE id = ${initial.customerId} FOR UPDATE`);
+      }
+      const members = group?.mode === 'per_pet'
+        ? await tx.customerPetPackage.findMany({
+            where: { customerId: initial.customerId, notes: { contains: group.id }, status: { not: 'cancelled' } },
+            orderBy: { id: 'asc' },
+            include: { items: true, pet: true, customer: true },
+          })
+        : await tx.customerPetPackage.findMany({
+            where: { id: contractId },
+            orderBy: { id: 'asc' },
+            include: { items: true, pet: true, customer: true },
+          });
+
+      for (const id of [...new Set(members.map((m: any) => m.comandaId).filter(Boolean))].sort()) {
+        if (typeof tx.$queryRaw === 'function') {
+          await tx.$queryRaw(Prisma.sql`SELECT id FROM comandas WHERE id = ${id} FOR UPDATE`);
+        }
+      }
+      for (const member of members) {
+        if (typeof tx.$queryRaw === 'function') {
+          await tx.$queryRaw(Prisma.sql`SELECT id FROM customer_pet_packages WHERE id = ${member.id} FOR UPDATE`);
+        }
+      }
+
+      const paidMembers = members.filter((m: any) => m.paymentStatus === 'paid');
+      if (!paidMembers.length) return;
+
+      const totalGroupFinal = Number(
+        members.reduce((sum: number, m: any) => sum + Number(m.finalPrice || 0), 0).toFixed(2),
+      );
+      let reusableComandaId: string | null = null;
+      const existingComandaId = members.find((m: any) => Boolean(m.comandaId))?.comandaId || null;
+      if (existingComandaId && typeof tx.comanda?.findUnique === 'function') {
+        const existingCmd = await tx.comanda.findUnique({ where: { id: existingComandaId } });
+        if (existingCmd && ['open', 'waiting_payment'].includes(existingCmd.status) && !existingCmd.saleId) {
+          reusableComandaId = existingCmd.id;
+        }
+      }
+
+      if (
+        !reusableComandaId &&
+        totalGroupFinal > 0 &&
+        typeof tx.category?.findFirst === 'function' &&
+        typeof tx.comanda?.create === 'function'
+      ) {
+        const primary = members[0];
+        const petNamesLabel = members.length > 1
+          ? members.map((m: any) => m.pet?.name || 'Pet').join(', ')
+          : primary?.pet?.name || 'Compartilhado';
+        const comanda = await this.createComandaForPackageContract(tx, {
+          contractId: primary.id,
+          groupContractIds: members.map((m: any) => m.id),
+          planId: primary.packagePlanId || null,
+          planName: primary.planNameSnapshot || 'Pacote Pet',
+          customerName: primary?.customer?.name || initial.customer?.name || 'Tutor',
+          petName: petNamesLabel,
+          finalPrice: totalGroupFinal,
+        });
+        reusableComandaId = comanda?.id || null;
+      }
+
+      const reversedAt = new Date();
+      for (const member of paidMembers) {
+        await tx.customerPetPackage.update({
+          where: { id: member.id },
+          data: {
+            paymentStatus: 'pending',
+            paymentMethod: 'comanda',
+            saleId: null,
+            ...(reusableComandaId ? { comandaId: reusableComandaId } : {}),
+            notes: stripReceiptNotes(member.notes),
+          },
+        });
+        const item = member.items?.[0];
+        if (item) {
+          await tx.customerPetPackageLedger.create({
+            data: {
+              idempotencyKey: `payrev:${member.id}:${randomUUID().slice(0, 8)}`,
+              customerPackageId: member.id,
+              customerPackageItemId: item.id,
+              petId: member.petId || null,
+              eventType: 'PAYMENT_REVERSED',
+              quantityDelta: 0,
+              balanceAfter: item.availableQuantity,
+              usedAfter: item.usedQuantity,
+              reservedAfter: item.reservedQuantity,
+              operatorId: actor?.operatorId || actor?.userId || null,
+              operatorName: actor?.name || null,
+              createdAt: reversedAt,
+              reason: `Pagamento estornado para pendente: ${reason}`,
+            },
+          });
+        }
+      }
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+
     return this.getContractById(contractId);
   }
 
@@ -2555,6 +2770,242 @@ export class PetshopPackagesService {
     }
   }
 
+  async adjustPendingContractValueInTx(
+    tx: any,
+    params: {
+      contract: {
+        id: string;
+        customerId: string;
+        status: string;
+        paymentStatus: string;
+        basePriceSnapshot: any;
+        finalPrice: any;
+        comandaId?: string | null;
+        notes?: string | null;
+        items?: any[];
+      };
+      previousCents: number;
+      nextCents: number;
+      description: string;
+      appointmentId?: string | null;
+      petId?: string | null;
+      ledgerItemId?: string | null;
+      actor?: PackageActor;
+      reason?: string | null;
+    },
+  ) {
+    const { contract, previousCents, nextCents, description } = params;
+    const deltaCents = nextCents - previousCents;
+    if (deltaCents === 0) return;
+    if (contract.status !== 'active') {
+      throw new BadRequestException('Somente pacotes ativos permitem ajustar valor vinculado.');
+    }
+    if (contract.paymentStatus !== 'pending') {
+      throw new BadRequestException('Este pacote já está pago. Estorne o pagamento do pacote antes de alterar valores somados a ele.');
+    }
+
+    const deltaDec = new Prisma.Decimal(deltaCents).div(100).toDecimalPlaces(2);
+    const prevDec = new Prisma.Decimal(previousCents).div(100).toDecimalPlaces(2);
+    const nextDec = new Prisma.Decimal(nextCents).div(100).toDecimalPlaces(2);
+    const nextBase = new Prisma.Decimal(contract.basePriceSnapshot || 0).plus(deltaDec).toDecimalPlaces(2);
+    const nextFinal = new Prisma.Decimal(contract.finalPrice || 0).plus(deltaDec).toDecimalPlaces(2);
+    if (nextBase.lt(0) || nextFinal.lt(0)) {
+      throw new BadRequestException('O ajuste resultaria em valor negativo no contrato do pacote.');
+    }
+
+    const patchGroupTotalInNotes = (rawNotes: string | null | undefined, deltaNum: number): string | null => {
+      if (typeof rawNotes !== 'string' || !rawNotes.trim().startsWith('{')) return rawNotes ?? null;
+      try {
+        const parsed = JSON.parse(rawNotes);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.packageGroup) {
+          const prevGroupTotal = Number(parsed.packageGroup.totalGroupPrice || 0);
+          parsed.packageGroup = {
+            ...parsed.packageGroup,
+            totalGroupPrice: Math.max(0, Number((prevGroupTotal + deltaNum).toFixed(2))),
+          };
+          return JSON.stringify(parsed);
+        }
+      } catch {}
+      return rawNotes;
+    };
+
+    const nextNotes = patchGroupTotalInNotes(contract.notes, Number(deltaDec));
+
+    await tx.customerPetPackage.update({
+      where: { id: contract.id },
+      data: {
+        basePriceSnapshot: nextBase,
+        finalPrice: nextFinal,
+        notes: nextNotes,
+      },
+    });
+
+    const groupMeta = contractMetadata(contract.notes).packageGroup;
+    if (groupMeta?.mode === 'per_pet' && groupMeta?.id && typeof tx.customerPetPackage?.findMany === 'function') {
+      const siblings = await tx.customerPetPackage.findMany({
+        where: {
+          customerId: contract.customerId,
+          id: { not: contract.id },
+          notes: { contains: groupMeta.id },
+          status: { not: 'cancelled' },
+        },
+        select: { id: true, notes: true },
+      });
+      for (const sibling of siblings) {
+        const siblingNotes = patchGroupTotalInNotes(sibling.notes, Number(deltaDec));
+        if (siblingNotes !== sibling.notes) {
+          await tx.customerPetPackage.update({
+            where: { id: sibling.id },
+            data: { notes: siblingNotes },
+          });
+        }
+      }
+    }
+
+    if (contract.comandaId && tx.comanda?.findUnique) {
+      if (typeof tx.$queryRaw === 'function') {
+        await tx.$queryRaw(Prisma.sql`SELECT id FROM comandas WHERE id = ${contract.comandaId} FOR UPDATE`);
+      }
+      const cmd = await tx.comanda.findUnique({
+        where: { id: contract.comandaId },
+        include: { items: true },
+      });
+      if (cmd) {
+        if (cmd.saleId || !['open', 'waiting_payment'].includes(cmd.status)) {
+          throw new BadRequestException('A comanda vinculada ao pacote já foi fechada ou paga no caixa. Estorne o pagamento antes de ajustar o valor.');
+        }
+
+        const nextComandaTotal = new Prisma.Decimal(cmd.total || 0).plus(deltaDec).toDecimalPlaces(2);
+        if (nextComandaTotal.lt(0)) {
+          throw new BadRequestException('O ajuste deixaria a comanda do pacote com valor negativo.');
+        }
+
+        const activeItems = (cmd.items || []).filter((item: any) => (item.status || 'active') === 'active');
+        const exactUpgradeItems = activeItems.filter(
+          (item: any) =>
+            item.productId === PACKAGE_UPGRADE_SERVICE_ID &&
+            new Prisma.Decimal(item.unitPrice || 0).eq(prevDec) &&
+            new Prisma.Decimal(item.totalPrice || 0).eq(prevDec),
+        );
+        const matchingItem =
+          exactUpgradeItems.find((item: any) =>
+            description && String(item.notes || '').toLowerCase().includes(description.slice(0, 12).toLowerCase()),
+          ) || exactUpgradeItems[exactUpgradeItems.length - 1];
+
+        const now = new Date();
+        if (matchingItem && typeof tx.comandaItem?.update === 'function') {
+          await tx.comandaItem.update({
+            where: { id: matchingItem.id },
+            data: {
+              status: 'removed',
+              removedAt: now,
+              removalReason: `Valor ajustado no atendimento (R$ ${prevDec.toFixed(2)} -> R$ ${nextDec.toFixed(2)})`,
+              removedByOperatorId: params.actor?.operatorId || null,
+              removedByName: params.actor?.name || 'Operador',
+            },
+          });
+          if (nextCents > 0) {
+            await this.ensurePackageUpgradeBackingInTx(tx);
+            await tx.comandaItem.create({
+              data: {
+                comandaId: cmd.id,
+                productId: PACKAGE_UPGRADE_SERVICE_ID,
+                quantity: new Prisma.Decimal(1),
+                unitPrice: nextDec,
+                totalPrice: nextDec,
+                notes: (matchingItem.notes || description).slice(0, 50),
+                stockDeducted: true,
+                kdsStatus: 'READY',
+              },
+            });
+          }
+        } else if (deltaCents > 0 && typeof tx.comandaItem?.create === 'function') {
+          await this.ensurePackageUpgradeBackingInTx(tx);
+          await tx.comandaItem.create({
+            data: {
+              comandaId: cmd.id,
+              productId: PACKAGE_UPGRADE_SERVICE_ID,
+              quantity: new Prisma.Decimal(1),
+              unitPrice: deltaDec,
+              totalPrice: deltaDec,
+              notes: `Ajuste: ${description}`.slice(0, 50),
+              stockDeducted: true,
+              kdsStatus: 'READY',
+            },
+          });
+        } else if (deltaCents < 0) {
+          const absDelta = deltaDec.abs();
+          const reducibleItem = activeItems.find(
+            (item: any) =>
+              new Prisma.Decimal(item.quantity || 1).eq(1) &&
+              new Prisma.Decimal(item.totalPrice || 0).gte(absDelta),
+          );
+          if (reducibleItem && typeof tx.comandaItem?.update === 'function') {
+            const reducedPrice = new Prisma.Decimal(reducibleItem.totalPrice || 0).minus(absDelta).toDecimalPlaces(2);
+            await tx.comandaItem.update({
+              where: { id: reducibleItem.id },
+              data: {
+                status: 'removed',
+                removedAt: now,
+                removalReason: `Valor ajustado no atendimento (-R$ ${absDelta.toFixed(2)})`,
+                removedByOperatorId: params.actor?.operatorId || null,
+                removedByName: params.actor?.name || 'Operador',
+              },
+            });
+            if (reducedPrice.gt(0) && typeof tx.comandaItem?.create === 'function') {
+              await tx.comandaItem.create({
+                data: {
+                  comandaId: cmd.id,
+                  productId: reducibleItem.productId,
+                  quantity: new Prisma.Decimal(1),
+                  unitPrice: reducedPrice,
+                  totalPrice: reducedPrice,
+                  notes: reducibleItem.notes || description.slice(0, 50),
+                  stockDeducted: true,
+                  kdsStatus: 'READY',
+                },
+              });
+            }
+          }
+        }
+
+        await tx.comanda.update({
+          where: { id: cmd.id },
+          data: { total: nextComandaTotal },
+        });
+      }
+    }
+
+    const ledgerItem =
+      (params.ledgerItemId ? contract.items?.find(i => i.id === params.ledgerItemId) : null) ||
+      contract.items?.[0];
+    if (ledgerItem) {
+      const signLabel = deltaDec.gt(0)
+        ? `+R$ ${deltaDec.toFixed(2).replace('.', ',')}`
+        : `-R$ ${deltaDec.abs().toFixed(2).replace('.', ',')}`;
+      const prevFmt = prevDec.toFixed(2).replace('.', ',');
+      const nextFmt = nextDec.toFixed(2).replace('.', ',');
+      const reasonSuffix = params.reason ? ` · ${params.reason}` : '';
+      await tx.customerPetPackageLedger.create({
+        data: {
+          idempotencyKey: `value-edit:${contract.id}:${randomUUID()}`,
+          customerPackageId: contract.id,
+          customerPackageItemId: ledgerItem.id,
+          appointmentId: params.appointmentId || null,
+          petId: params.petId || null,
+          eventType: 'VALUE_ADJUSTMENT',
+          quantityDelta: 0,
+          balanceAfter: Number(ledgerItem.availableQuantity || 0),
+          usedAfter: Number(ledgerItem.usedQuantity || 0),
+          reservedAfter: Number(ledgerItem.reservedQuantity || 0),
+          operatorId: params.actor?.operatorId || params.actor?.userId || null,
+          operatorName: params.actor?.name || null,
+          reason: `Ajuste de valor (${description}): R$ ${prevFmt} -> R$ ${nextFmt} (${signLabel})${reasonSuffix}`,
+        },
+      });
+    }
+  }
+
   private resolveServicePriceAndDurationFallback(service: any, petChar: { species?: string | null; size?: string | null; coatType?: string | null }) {
     if (this.pricing?.resolvePriceAndDuration) {
       return this.pricing.resolvePriceAndDuration(service, petChar);
@@ -3060,6 +3511,7 @@ export class PetshopPackagesService {
         const nonStageKinds = new Set([
           'service_added',
           'service_swapped',
+          'service_value_updated',
           'taxi_added',
           'prepayment',
           'additional_charge',

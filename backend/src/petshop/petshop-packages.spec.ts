@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
-import { PetshopPackagesService } from './petshop-packages.service';
+import { Prisma } from '@prisma/client';
+import { PACKAGE_UPGRADE_SERVICE_ID, PetshopPackagesService } from './petshop-packages.service';
 import { PetshopWhatsappService } from './petshop-whatsapp.service';
 
 describe('PetshopPackagesService & PetshopWhatsappService', () => {
@@ -1336,6 +1337,420 @@ describe('PetshopPackagesService & PetshopWhatsappService', () => {
           },
         },
       }));
+    });
+  });
+
+  describe('PetshopPackagesService — Estorno de Pagamento para Pendente', () => {
+    const buildReverseHarness = (overrides: { saleId?: string | null; nfceStatus?: string | null; notes?: string | null; existingPayLedger?: boolean } = {}) => {
+      const updatedContracts: any[] = [];
+      const createdLedgers: any[] = [];
+      const createdComandas: any[] = [];
+
+      const contractRow: any = {
+        id: 'pkg-rev-1',
+        customerId: 'cust-1',
+        petId: 'pet-1',
+        packagePlanId: 'plan-1',
+        planNameSnapshot: 'Pacote Mensal 4 Banhos',
+        status: 'active',
+        paymentStatus: 'paid',
+        paymentMethod: 'pix',
+        saleId: overrides.saleId ?? null,
+        comandaId: null,
+        finalPrice: 200,
+        notes: overrides.notes ?? JSON.stringify({
+          userNotes: 'Cliente preferencial',
+          receipt: { receivedAt: '2026-12-01T10:00:00.000Z', payments: [{ method: 'pix', amount: 200 }] },
+        }),
+        customer: { id: 'cust-1', name: 'Adriana' },
+        pet: { id: 'pet-1', name: 'Mel' },
+        items: [{ id: 'item-1', availableQuantity: 4, usedQuantity: 0, reservedQuantity: 0 }],
+      };
+
+      const tx: any = {
+        $queryRaw: jest.fn().mockResolvedValue([]),
+        customerPetPackage: {
+          findMany: jest.fn().mockImplementation(async () => [contractRow]),
+          update: jest.fn().mockImplementation(async ({ data }) => {
+            Object.assign(contractRow, data);
+            updatedContracts.push(data);
+            return contractRow;
+          }),
+        },
+        customerPetPackageLedger: {
+          findUnique: jest.fn().mockResolvedValue(overrides.existingPayLedger ? { id: 'ledg-old' } : null),
+          create: jest.fn().mockImplementation(async ({ data }) => {
+            createdLedgers.push(data);
+            return data;
+          }),
+        },
+        category: {
+          findFirst: jest.fn().mockResolvedValue({ id: 'cat-pkg', name: 'Pacotes Pet' }),
+        },
+        product: {
+          upsert: jest.fn().mockResolvedValue({ id: 'pkg-plan-1' }),
+        },
+        comanda: {
+          findUnique: jest.fn().mockResolvedValue(null),
+          updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+          create: jest.fn().mockImplementation(async ({ data }) => {
+            const cmd = { id: 'cmd-reopened-1', ...data };
+            createdComandas.push(cmd);
+            return cmd;
+          }),
+        },
+      };
+
+      const prisma: any = {
+        $transaction: jest.fn(cb => cb(tx)),
+        customerPetPackage: {
+          findUnique: jest.fn().mockResolvedValue(contractRow),
+        },
+        sale: {
+          findUnique: jest.fn().mockResolvedValue(
+            overrides.saleId
+              ? { id: overrides.saleId, status: 'completed', nfceStatus: overrides.nfceStatus ?? null }
+              : null,
+          ),
+        },
+      };
+
+      const cancelSale = jest.fn().mockImplementation(async () => {
+        if (overrides.saleId) {
+          contractRow.paymentStatus = 'pending';
+          contractRow.saleId = null;
+        }
+        return { id: overrides.saleId, status: 'cancelled' };
+      });
+
+      const pkgService = new PetshopPackagesService(
+        { getTenantClient: jest.fn().mockResolvedValue(prisma) } as any,
+        { get: jest.fn().mockReturnValue({ tenantId: 't-1', databaseUrl: 'mysql://test' }) } as any,
+        undefined,
+        undefined,
+        undefined,
+        { cancel: cancelSale } as any,
+      );
+      jest.spyOn(pkgService, 'getContractById').mockImplementation(async () => ({
+        ...contractRow,
+        scheduledAppointments: [],
+      }));
+
+      return { pkgService, contractRow, updatedContracts, createdLedgers, createdComandas, cancelSale };
+    };
+
+    it('reverte pacote marcado como pago direto no Pet Shop para Pendente Caixa, preserva observações e abre comanda', async () => {
+      const h = buildReverseHarness();
+      const result: any = await h.pkgService.reverseContractPayment(
+        'pkg-rev-1',
+        { reason: 'Salvo como pago sem querer' },
+        { userId: 'u-1', name: 'Lucas' },
+      );
+
+      expect(result.paymentStatus).toBe('pending');
+      expect(h.updatedContracts[0]).toEqual(expect.objectContaining({
+        paymentStatus: 'pending',
+        paymentMethod: 'comanda',
+        saleId: null,
+        comandaId: 'cmd-reopened-1',
+        notes: 'Cliente preferencial',
+      }));
+      expect(h.createdComandas[0]).toEqual(expect.objectContaining({
+        status: 'waiting_payment',
+        notes: expect.stringContaining('"c":"pkg-rev-1"'),
+      }));
+      expect(h.createdLedgers[0]).toEqual(expect.objectContaining({
+        eventType: 'PAYMENT_REVERSED',
+        reason: expect.stringContaining('Salvo como pago sem querer'),
+      }));
+      expect(h.cancelSale).not.toHaveBeenCalled();
+    });
+
+    it('cancela a venda vinculada no caixa ao estornar pacote pago via PDV e bloqueia NFC-e autorizada', async () => {
+      const blocked = buildReverseHarness({ saleId: 'sale-nfce', nfceStatus: 'autorizada' });
+      await expect(
+        blocked.pkgService.reverseContractPayment('pkg-rev-1', { reason: 'Estorno teste' }),
+      ).rejects.toThrow('NFC-e autorizada');
+      expect(blocked.cancelSale).not.toHaveBeenCalled();
+
+      const paidPdv = buildReverseHarness({ saleId: 'sale-pdv-1' });
+      const res: any = await paidPdv.pkgService.reverseContractPayment('pkg-rev-1', { reason: 'Salvo como pago errado' });
+      expect(paidPdv.cancelSale).toHaveBeenCalledWith('sale-pdv-1', 'Salvo como pago errado');
+      expect(res.paymentStatus).toBe('pending');
+    });
+
+    it('permite confirmar novo recebimento após estorno prévio sem colidir idempotencyKey no ledger', async () => {
+      const h = buildReverseHarness({ existingPayLedger: true });
+      h.contractRow.paymentStatus = 'pending';
+      h.contractRow.notes = null;
+
+      await h.pkgService.confirmContractPayment(
+        'pkg-rev-1',
+        { payments: [{ method: 'pix', amount: 200 }] },
+        { userId: 'u-1', name: 'Lucas' },
+      );
+
+      expect(h.createdLedgers[0].eventType).toBe('PAYMENT_RECEIVED');
+      expect(h.createdLedgers[0].idempotencyKey).toMatch(/^payment:pkg-rev-1:[a-f0-9-]+$/);
+    });
+  });
+
+  describe('PetshopPackagesService — Ajuste de valor somado ao pacote (adjustPendingContractValueInTx & editablePriceItems)', () => {
+    function buildValueAdjustHarness(overrides?: {
+      paymentStatus?: string;
+      status?: string;
+      comandaStatus?: string;
+      comandaSaleId?: string | null;
+      comandaTotal?: number;
+      comandaItems?: any[];
+      siblings?: any[];
+    }) {
+      const siblingUpdates: any[] = [];
+      const contractUpdates: any[] = [];
+      const comandaItemUpdates: any[] = [];
+      const comandaItemCreates: any[] = [];
+      const comandaUpdates: any[] = [];
+      const createdLedgers: any[] = [];
+
+      const contract: any = {
+        id: 'pkg-val-1',
+        customerId: 'cust-1',
+        status: overrides?.status ?? 'active',
+        paymentStatus: overrides?.paymentStatus ?? 'pending',
+        basePriceSnapshot: new Prisma.Decimal(165),
+        finalPrice: new Prisma.Decimal(165),
+        comandaId: 'cmd-1',
+        notes: JSON.stringify({
+          packageGroup: { id: 'grp-1', mode: 'per_pet', totalGroupPrice: 300 },
+        }),
+        items: [{ id: 'pkg-item-1' }],
+      };
+
+      const siblings = overrides?.siblings ?? [
+        {
+          id: 'pkg-val-1',
+          notes: JSON.stringify({ packageGroup: { id: 'grp-1', mode: 'per_pet', totalGroupPrice: 300 } }),
+        },
+        {
+          id: 'pkg-val-2',
+          notes: JSON.stringify({ packageGroup: { id: 'grp-1', mode: 'per_pet', totalGroupPrice: 300 } }),
+        },
+      ];
+
+      const cmd = {
+        id: 'cmd-1',
+        status: overrides?.comandaStatus ?? 'waiting_payment',
+        saleId: overrides?.comandaSaleId ?? null,
+        total: new Prisma.Decimal(overrides?.comandaTotal ?? 165),
+        items: overrides?.comandaItems ?? [
+          {
+            id: 'ci-base',
+            productId: 'pkg-plan-1',
+            quantity: new Prisma.Decimal(1),
+            unitPrice: new Prisma.Decimal(135),
+            totalPrice: new Prisma.Decimal(135),
+            status: 'active',
+            notes: 'Pacote base',
+          },
+          {
+            id: 'ci-diff',
+            productId: PACKAGE_UPGRADE_SERVICE_ID,
+            quantity: new Prisma.Decimal(1),
+            unitPrice: new Prisma.Decimal(30),
+            totalPrice: new Prisma.Decimal(30),
+            status: 'active',
+            notes: 'Diferença (Banho + tosa higiênica)',
+          },
+        ],
+      };
+
+      const tx: any = {
+        $queryRaw: jest.fn().mockResolvedValue([]),
+        customerPetPackage: {
+          update: jest.fn().mockImplementation(async ({ where, data }) => {
+            if (where.id === contract.id) {
+              contractUpdates.push(data);
+            } else {
+              siblingUpdates.push({ id: where.id, data });
+            }
+            return { id: where.id, ...data };
+          }),
+          findMany: jest.fn().mockResolvedValue(siblings),
+        },
+        comanda: {
+          findUnique: jest.fn().mockResolvedValue(cmd),
+          update: jest.fn().mockImplementation(async ({ data }) => {
+            comandaUpdates.push(data);
+            return { ...cmd, ...data };
+          }),
+        },
+        comandaItem: {
+          update: jest.fn().mockImplementation(async ({ where, data }) => {
+            comandaItemUpdates.push({ id: where.id, data });
+            return { id: where.id, ...data };
+          }),
+          create: jest.fn().mockImplementation(async ({ data }) => {
+            comandaItemCreates.push(data);
+            return data;
+          }),
+        },
+        category: {
+          findFirst: jest.fn().mockResolvedValue({ id: 'cat-1' }),
+          create: jest.fn().mockResolvedValue({ id: 'cat-1' }),
+        },
+        product: {
+          upsert: jest.fn().mockResolvedValue({ id: PACKAGE_UPGRADE_SERVICE_ID }),
+        },
+        petService: {
+          upsert: jest.fn().mockResolvedValue({ id: PACKAGE_UPGRADE_SERVICE_ID }),
+        },
+        customerPetPackageLedger: {
+          create: jest.fn().mockImplementation(async ({ data }) => {
+            createdLedgers.push(data);
+            return data;
+          }),
+        },
+      };
+
+      const pkgService = new PetshopPackagesService(
+        { getTenantClient: jest.fn().mockResolvedValue({}) } as any,
+        { get: jest.fn().mockReturnValue({ tenantId: 't-1', databaseUrl: 'mysql://test' }) } as any,
+      );
+
+      return {
+        pkgService,
+        tx,
+        contract,
+        contractUpdates,
+        siblingUpdates,
+        comandaItemUpdates,
+        comandaItemCreates,
+        comandaUpdates,
+        createdLedgers,
+      };
+    }
+
+    it('ajusta contrato, irmãos do grupo per_pet, audita ComandaItem e registra VALUE_ADJUSTMENT ao subir de 30 para 35', async () => {
+      const h = buildValueAdjustHarness();
+
+      await h.pkgService.adjustPendingContractValueInTx(h.tx, {
+        contract: h.contract,
+        previousCents: 3000,
+        nextCents: 3500,
+        description: 'Diferença (Banho + tosa higiênica por Banho + tosa na máquina)',
+        appointmentId: 'apt-1',
+        petId: 'pet-1',
+        actor: { operatorId: 'op-1', name: 'Juliana' },
+        reason: 'Valor correto era 35',
+      });
+
+      expect(Number(h.contractUpdates[0].basePriceSnapshot)).toBe(170);
+      expect(Number(h.contractUpdates[0].finalPrice)).toBe(170);
+      expect(JSON.parse(h.contractUpdates[0].notes).packageGroup.totalGroupPrice).toBe(305);
+      expect(JSON.parse(h.siblingUpdates[0].data.notes).packageGroup.totalGroupPrice).toBe(305);
+      expect(h.comandaItemUpdates[0]).toEqual(
+        expect.objectContaining({
+          id: 'ci-diff',
+          data: expect.objectContaining({ status: 'removed', removedByName: 'Juliana' }),
+        }),
+      );
+      expect(Number(h.comandaItemCreates[0].totalPrice)).toBe(35);
+      expect(Number(h.comandaUpdates[0].total)).toBe(170);
+      expect(h.createdLedgers[0]).toEqual(
+        expect.objectContaining({
+          eventType: 'VALUE_ADJUSTMENT',
+          appointmentId: 'apt-1',
+          petId: 'pet-1',
+        }),
+      );
+    });
+
+    it('remove o ComandaItem antigo sem recriar item R$ 0,00 quando reduzido a zero e bloqueia contrato pago', async () => {
+      const zero = buildValueAdjustHarness();
+      await zero.pkgService.adjustPendingContractValueInTx(zero.tx, {
+        contract: zero.contract,
+        previousCents: 3000,
+        nextCents: 0,
+        description: 'Diferença (Banho + tosa higiênica por Banho + tosa na máquina)',
+        actor: { operatorId: 'op-1', name: 'Juliana' },
+      });
+      expect(zero.comandaItemUpdates[0].data.status).toBe('removed');
+      expect(zero.comandaItemCreates).toHaveLength(0);
+      expect(Number(zero.comandaUpdates[0].total)).toBe(135);
+
+      const paid = buildValueAdjustHarness({ paymentStatus: 'paid' });
+      await expect(
+        paid.pkgService.adjustPendingContractValueInTx(paid.tx, {
+          contract: paid.contract,
+          previousCents: 3000,
+          nextCents: 3500,
+          description: 'Diferença',
+        }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('expõe editablePriceItems em getContractById apenas para diferenças somadas ao pacote pendente ou extras avulsos não entregues', async () => {
+      const appointment = {
+        id: 'apt-edit-1',
+        startsAt: new Date('2026-12-02T09:00:00Z'),
+        endsAt: new Date('2026-12-02T10:30:00Z'),
+        status: 'scheduled',
+        updatedAt: new Date('2026-12-01T18:32:00Z'),
+        pet: { id: 'pet-1', name: 'Tekila' },
+        services: [{ id: 's-res', nameSnapshot: 'Banho + tosa na máquina', coverageStatus: 'reserved' }],
+      };
+      const prismaMock: any = {
+        customerPetPackage: {
+          updateMany: jest.fn(),
+          findUnique: jest.fn().mockResolvedValue({
+            id: 'pkg-open-1',
+            status: 'active',
+            paymentStatus: 'pending',
+            notes: null,
+          }),
+        },
+        petAppointment: { findMany: jest.fn().mockResolvedValue([appointment]) },
+        petAppointmentService: {
+          findMany: jest.fn().mockResolvedValue([
+            {
+              id: 's-diff',
+              appointmentId: 'apt-edit-1',
+              serviceId: PACKAGE_UPGRADE_SERVICE_ID,
+              nameSnapshot: 'Diferença (Banho + tosa higiênica por Banho + tosa na máquina)',
+              isCombo: false,
+              priceSnapshot: 30,
+              coveredAmount: 30,
+              customerPackageId: 'pkg-open-1',
+            },
+            {
+              id: 's-combo',
+              appointmentId: 'apt-edit-1',
+              serviceId: 'combo-1',
+              nameSnapshot: 'Combo Tosa',
+              isCombo: true,
+              priceSnapshot: 50,
+              coveredAmount: 0,
+              customerPackageId: null,
+            },
+          ]),
+        },
+      };
+      const pkgService = new PetshopPackagesService(
+        { getTenantClient: jest.fn().mockResolvedValue(prismaMock) } as any,
+        { get: jest.fn().mockReturnValue({ tenantId: 't-1', databaseUrl: 'mysql://test' }) } as any,
+      );
+
+      const contract: any = await pkgService.getContractById('pkg-open-1');
+      expect(contract.scheduledAppointments[0].editablePriceItems).toEqual([
+        {
+          id: 's-diff',
+          serviceId: PACKAGE_UPGRADE_SERVICE_ID,
+          nameSnapshot: 'Diferença (Banho + tosa higiênica por Banho + tosa na máquina)',
+          priceSnapshot: 30,
+          coveredAmount: 30,
+          isBundledIntoPackage: true,
+        },
+      ]);
     });
   });
 

@@ -32,6 +32,8 @@ export function resolvePetAvatarUrl(pet: { name?: string | null; species?: strin
   return dogPool[code % dogPool.length];
 }
 
+const failedAvatarUrls = new Set<string>();
+
 export function PetAvatar({
   pet,
   size = 'md',
@@ -41,12 +43,12 @@ export function PetAvatar({
   size?: 'xs' | 'sm' | 'md' | 'lg';
   alt?: string;
 }) {
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState(() => failedAvatarUrls.has(resolvePetAvatarUrl(pet)));
   const src = resolvePetAvatarUrl(pet);
   const dims = size === 'xs' ? 'h-6 w-6 text-[10px]' : size === 'sm' ? 'h-9 w-9 text-xs' : size === 'lg' ? 'h-12 w-12 text-sm' : 'h-11 w-11 text-xs';
 
   useEffect(() => {
-    setFailed(false);
+    setFailed(failedAvatarUrls.has(src));
   }, [src]);
 
   if (failed) {
@@ -61,7 +63,7 @@ export function PetAvatar({
     <img
       src={src}
       alt={alt}
-      onError={() => setFailed(true)}
+      onError={() => { failedAvatarUrls.add(src); setFailed(true); }}
       className={`shrink-0 rounded-full border border-[var(--pc-border)] bg-[var(--pc-surface-subtle)] object-cover ring-2 ring-white shadow-xs ${dims}`}
       loading="lazy"
     />
@@ -143,7 +145,7 @@ export function Modal({
     const previousFocus = document.activeElement as HTMLElement | null;
     const dialog = dialogRef.current;
     const focusable = () => Array.from(dialog?.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])') || []);
-    focusable()[0]?.focus();
+    if (dialog && !dialog.contains(document.activeElement)) focusable()[0]?.focus();
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (modalHistoryTokens[modalHistoryTokens.length - 1] !== historyToken.current) return;
@@ -201,7 +203,7 @@ export function Modal({
 
   return (
     <div
-      className={`fixed inset-0 z-[80] grid min-w-0 place-items-end overflow-x-clip bg-slate-950/50 p-0 pt-[max(0.75rem,env(safe-area-inset-top,0px))] backdrop-blur-[2px] sm:place-items-center sm:p-4 ${suspended ? 'invisible pointer-events-none' : ''}`}
+      className={`fixed inset-0 z-[80] grid min-w-0 place-items-end overflow-x-clip bg-slate-950/50 p-0 pt-[max(0.75rem,env(safe-area-inset-top,0px))] sm:place-items-center sm:p-4 ${suspended ? 'invisible pointer-events-none' : ''}`}
       aria-hidden={suspended}
       onMouseDown={event => {
         if (event.target === event.currentTarget) onClose();

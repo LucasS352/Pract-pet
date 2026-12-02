@@ -13,10 +13,10 @@ export default defineConfig({
     react(),
 
     VitePWA({
-      // 'autoUpdate' instala e ativa o novo SW imediatamente sem prompt
-      registerType: 'autoUpdate',
+      // Aguarda o operador concluir a tarefa antes de ativar uma nova versão.
+      registerType: 'prompt',
 
-      // O service worker é gerado pelo Workbox; autoUpdate controla a ativação.
+      // O service worker é gerado pelo Workbox; a interface controla a ativação.
       strategies: 'generateSW',
 
       // Ponto de entrada do manifest

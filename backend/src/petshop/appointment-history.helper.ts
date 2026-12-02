@@ -307,9 +307,18 @@ export function enrichAppointmentHistory<T extends Record<string, any>>(
       );
     }
 
-    // Preserva entradas não-duplicadas anteriores (ex: service_added, reagendamento, prepayment)
+    // Preserva entradas não-duplicadas anteriores (ex: service_added, service_swapped, service_value_updated, reagendamento, prepayment)
     const nonStageEntries = existingHistory.filter(
-      h => h && (h.kind === 'service_added' || h.kind === 'prepayment' || h.kind === 'additional_charge' || h.kind === 'additional_charge_reversed' || h.rescheduledFrom || h.status === 'scheduled'),
+      h =>
+        h &&
+        (h.kind === 'service_added' ||
+          h.kind === 'service_swapped' ||
+          h.kind === 'service_value_updated' ||
+          h.kind === 'prepayment' ||
+          h.kind === 'additional_charge' ||
+          h.kind === 'additional_charge_reversed' ||
+          h.rescheduledFrom ||
+          h.status === 'scheduled'),
     );
     nextHistory = [...nonStageEntries, ...reconstructed];
   }

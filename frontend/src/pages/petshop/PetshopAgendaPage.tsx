@@ -3,6 +3,26 @@ import { PaymentModal } from '@/components/PaymentModal';
 import { CancelAppointmentModal } from './CancelAppointmentModal';
 import { RescheduleAppointmentModal } from './RescheduleAppointmentModal';
 import { ExchangePackageServiceModal, type ExchangePackageServiceTarget } from './ExchangePackageServiceModal';
+import {
+  EditAppointmentServicePriceModal,
+  type EditAppointmentServicePriceTarget,
+} from './EditAppointmentServicePriceModal';
+import { PendingReceivablesModal } from './PendingReceivablesModal';
+import {
+  type AgendaPaymentFilter,
+  type AgendaTaxiFilter,
+  type AgendaTypeFilter,
+  amountToCharge,
+  canChargeExtraEarly,
+  filterAgendaAppointments,
+  getPendingPackageContract,
+  isExtraServiceEntry,
+  isPackageCoveredAppointment,
+  normalizeSizeKey,
+  payableServiceAmount,
+  payableTaxiAmount,
+  summarizeAgendaFilters,
+} from './agenda-filters';
 import { buildWhatsAppMessage } from './appointment-media';
 import { usePetshopContext } from '@/layouts/PetshopLayout';
 import { useAuthStore } from '@/store/auth';
@@ -35,6 +55,7 @@ import {
   MessageCircle,
   PackageCheck,
   PawPrint,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -133,60 +154,6 @@ function getAppointmentSteps(apt: Appointment) {
   return resolveAppointmentSteps(apt);
 }
 
-function payableServiceAmount(appointment: Appointment, service: Appointment['services'][number]): number {
-  if (service.comboParentId || ['reserved', 'consumed'].includes(service.coverageStatus || '') || service.chargedSaleId) return 0;
-  const amount = Math.max(0, Number(service.priceSnapshot || 0) - Number(service.coveredAmount || 0));
-  if (amount <= 0) return 0;
-  if (appointment.paidAmount == null) return amount;
-  const paidAt = appointment.paidAt ? new Date(appointment.paidAt).getTime() : 0;
-  return appointment.stageHistory?.some(entry => entry.kind === 'service_added' && entry.appointmentServiceId === service.id &&
-    new Date(entry.at).getTime() > paidAt) ? amount : 0;
-}
-
-function payableTaxiAmount(appointment: Appointment): number {
-  const taxiAddedAfterPayment = appointment.stageHistory?.some(entry => entry.kind === 'taxi_added' &&
-    new Date(entry.at).getTime() > (appointment.paidAt ? new Date(appointment.paidAt).getTime() : 0));
-  return (appointment.paidAmount == null || taxiAddedAfterPayment) && appointment.transport?.enabled && !appointment.transport.coveredByPackage
-    ? Math.max(0, Number(appointment.transport.fee || 0)) : 0;
-}
-
-function amountToCharge(appointment: Appointment): number {
-  const services = (appointment.services || []).reduce((sum, service) => sum + payableServiceAmount(appointment, service), 0);
-  return Math.round((services + payableTaxiAmount(appointment)) * 100) / 100;
-}
-
-function getPendingPackageContract(appointment: Appointment): { id: string; planNameSnapshot: string } | null {
-  const match = (appointment.services || []).find(
-    service =>
-      (service.coverageStatus === 'reserved' || service.coverageStatus === 'consumed') &&
-      service.customerPackage?.paymentStatus === 'pending',
-  );
-  return match?.customerPackage
-    ? { id: match.customerPackage.id, planNameSnapshot: match.customerPackage.planNameSnapshot }
-    : null;
-}
-
-function isExtraServiceEntry(appointment: Appointment, service: Appointment['services'][number]): boolean {
-  return Boolean(
-    appointment.stageHistory?.some(
-      entry => entry.kind === 'service_added' && entry.appointmentServiceId === service.id,
-    ),
-  );
-}
-
-function canChargeExtraEarly(appointment: Appointment): boolean {
-  if (['cancelled', 'no_show'].includes(appointment.status)) return false;
-  if (amountToCharge(appointment) <= 0) return false;
-  return (appointment.services || []).every(service => {
-    if (service.comboParentId) return true;
-    if (service.coverageStatus === 'reserved' || service.coverageStatus === 'consumed') return true;
-    if (Number(service.coveredAmount || 0) >= Number(service.priceSnapshot || 0) - 0.009) return true;
-    if (service.chargedSaleId) return true;
-    if (appointment.paidAmount != null && !isExtraServiceEntry(appointment, service)) return true;
-    return isExtraServiceEntry(appointment, service);
-  });
-}
-
 function canAddServiceAndChargeNow(appointment: Appointment): boolean {
   if (['requested', 'scheduled', 'ready', 'delivered'].includes(appointment.status)) return true;
   if (['cancelled', 'no_show'].includes(appointment.status)) return false;
@@ -210,17 +177,6 @@ function keepPaymentStatus(updated: Appointment, previous: Appointment): Appoint
 
 function hasTaxiDogReturn(apt: Appointment) {
   return Boolean(apt.transport?.enabled && ['round_trip', 'both', 'dropoff_only', 'dropoff'].includes(apt.transport.mode));
-}
-
-function normalizeSizeKey(rawSize?: string | null): string {
-  if (!rawSize) return 'small';
-  const s = rawSize.toLowerCase().trim();
-  if (s.includes('mini')) return 'mini';
-  if (s.includes('pequeno') || s === 'small' || s === 'p') return 'small';
-  if (s.includes('médio') || s.includes('medio') || s === 'medium' || s === 'm') return 'medium';
-  if (s.includes('grande') || s === 'large' || s === 'g') return 'large';
-  if (s.includes('gigante') || s === 'giant' || s === 'gg') return 'giant';
-  return s;
 }
 
 function sizeLabel(size?: string | null): string {
@@ -369,9 +325,48 @@ export default function PetshopAgendaPage() {
   const [selectedProfessional, setSelectedProfessional] = useState('all');
   const [selectedService, setSelectedService] = useState('all');
   const [selectedStatus, setSelectedStatus] = useState('all');
+  const [selectedType, setSelectedType] = useState<AgendaTypeFilter>(() => {
+    const param = searchParams.get('type');
+    return param === 'package' || param === 'standalone' ? param : 'all';
+  });
+  const [selectedPayment, setSelectedPayment] = useState<AgendaPaymentFilter>(() => {
+    const param = searchParams.get('payment');
+    return param === 'pending_any' ||
+      param === 'pending_standalone' ||
+      param === 'pending_package' ||
+      param === 'paid'
+      ? param
+      : 'all';
+  });
+  const [selectedTaxi, setSelectedTaxi] = useState<AgendaTaxiFilter>('all');
   const [selectedSex, setSelectedSex] = useState('all');
   const [selectedSize, setSelectedSize] = useState('all');
   const [hideCompleted, setHideCompleted] = useState(false);
+  const [openPendingReceivables, setOpenPendingReceivables] = useState(false);
+
+  const hasActiveFilters = Boolean(
+    searchTerm.trim() ||
+      selectedProfessional !== 'all' ||
+      selectedService !== 'all' ||
+      selectedStatus !== 'all' ||
+      selectedType !== 'all' ||
+      selectedPayment !== 'all' ||
+      selectedTaxi !== 'all' ||
+      selectedSex !== 'all' ||
+      selectedSize !== 'all',
+  );
+
+  const clearAllFilters = () => {
+    setSearchTerm('');
+    setSelectedProfessional('all');
+    setSelectedService('all');
+    setSelectedStatus('all');
+    setSelectedType('all');
+    setSelectedPayment('all');
+    setSelectedTaxi('all');
+    setSelectedSex('all');
+    setSelectedSize('all');
+  };
 
   // Modais e ações
   const [openReception, setOpenReception] = useState(false);
@@ -424,18 +419,29 @@ export default function PetshopAgendaPage() {
   const [appointmentPayment, setAppointmentPayment] = useState<{ saleId: string; total: number; paidAt: string; nfceStatus?: string | null } | null>(null);
   const [linkedPackageContracts, setLinkedPackageContracts] = useState<CustomerPetPackage[]>([]);
   const [loadingLinkedPackages, setLoadingLinkedPackages] = useState(false);
+  const [linkedPackageRefreshSeq, setLinkedPackageRefreshSeq] = useState(0);
   const [reversePaymentOpen, setReversePaymentOpen] = useState(false);
   const [reverseReason, setReverseReason] = useState('');
   const [reversingPayment, setReversingPayment] = useState(false);
+  const [reopenModalTarget, setReopenModalTarget] = useState<Appointment | null>(null);
+  const prevPaymentAppointmentIdRef = useRef<string | null>(null);
+  const prevPkgAppointmentIdRef = useRef<string | null>(null);
   useEffect(() => {
-    setAppointmentPayment(null);
-    if (!selectedAppointment?.id || isRestrictedStaff) return;
+    const nextId = selectedAppointment?.id ?? null;
+    if (prevPaymentAppointmentIdRef.current !== nextId) {
+      prevPaymentAppointmentIdRef.current = nextId;
+      setAppointmentPayment(null);
+    }
+    if (!nextId || isRestrictedStaff) {
+      if (!nextId) setAppointmentPayment(null);
+      return;
+    }
     const controller = new AbortController();
-    api.get(`/petshop/appointments/${selectedAppointment.id}/payment`, { signal: controller.signal })
+    api.get(`/petshop/appointments/${nextId}/payment`, { signal: controller.signal })
       .then(({ data }) => { if (!controller.signal.aborted) setAppointmentPayment(data?.saleId ? data : null); })
       .catch(() => { if (!controller.signal.aborted) setAppointmentPayment(null); });
     return () => controller.abort();
-  }, [selectedAppointment?.id, isRestrictedStaff]);
+  }, [selectedAppointment?.id, selectedAppointment?.isPaid, selectedAppointment?.status, isRestrictedStaff]);
 
   useEffect(() => {
     const pkgIds = Array.from(
@@ -445,13 +451,20 @@ export default function PetshopAgendaPage() {
           .filter((id): id is string => Boolean(id)),
       ),
     );
-    if (!selectedAppointment?.id || pkgIds.length === 0) {
+    const nextId = selectedAppointment?.id ?? null;
+    if (!nextId || pkgIds.length === 0) {
+      prevPkgAppointmentIdRef.current = nextId;
       setLinkedPackageContracts([]);
       setLoadingLinkedPackages(false);
       return;
     }
+    const isNewAppointment = prevPkgAppointmentIdRef.current !== nextId;
+    prevPkgAppointmentIdRef.current = nextId;
+    if (isNewAppointment) {
+      setLinkedPackageContracts([]);
+      setLoadingLinkedPackages(true);
+    }
     const controller = new AbortController();
-    setLoadingLinkedPackages(true);
     Promise.all(
       pkgIds.map(pkgId =>
         api
@@ -469,7 +482,7 @@ export default function PetshopAgendaPage() {
         if (!controller.signal.aborted) setLoadingLinkedPackages(false);
       });
     return () => controller.abort();
-  }, [selectedAppointment?.id, selectedAppointment?.status]);
+  }, [selectedAppointment?.id, selectedAppointment?.status, linkedPackageRefreshSeq]);
   const [updatingId, setUpdatingId] = useState('');
   const [notifyingId, setNotifyingId] = useState('');
   const [paymentItem, setPaymentItem] = useState<{ appointment: Appointment; total: number; prepay?: boolean; addonOnly?: boolean } | null>(null);
@@ -499,6 +512,7 @@ export default function PetshopAgendaPage() {
   const [extraServiceRecipientId, setExtraServiceRecipientId] = useState('');
   const [extraServiceChargeMode, setExtraServiceChargeMode] = useState<'charge_at_checkout' | 'charge_now' | 'add_to_package'>('charge_at_checkout');
   const [savingExtraService, setSavingExtraService] = useState(false);
+  const [editPriceTarget, setEditPriceTarget] = useState<EditAppointmentServicePriceTarget | null>(null);
   const [expandedManagementId, setExpandedManagementId] = useState<string | null>(null);
   const [managementTab, setManagementTab] = useState<'service' | 'commissions'>('service');
   const [reopenReason, setReopenReason] = useState('');
@@ -752,7 +766,7 @@ export default function PetshopAgendaPage() {
   };
 
   // Carregar atendimentos do período
-  const loadAppointments = (showLoading = true) => {
+  const loadAppointments = (showLoading = true): Promise<Appointment[] | null> => {
     const request = ++appointmentsRequest.current;
     if (showLoading) setLoading(true);
 
@@ -772,14 +786,19 @@ export default function PetshopAgendaPage() {
       to.setHours(23, 59, 59, 999);
     }
 
-    api
+    return api
       .get('/petshop/appointments', {
         params: { from: from.toISOString(), to: to.toISOString() },
       })
       .then(response => {
-        if (request === appointmentsRequest.current) setItems(Array.isArray(response.data) ? response.data : []);
+        const list = Array.isArray(response.data) ? response.data : [];
+        if (request === appointmentsRequest.current) setItems(list);
+        return list;
       })
-      .catch(() => { if (request === appointmentsRequest.current) toast.error('Erro ao carregar agendamentos.'); })
+      .catch(() => {
+        if (request === appointmentsRequest.current) toast.error('Erro ao carregar agendamentos.');
+        return null;
+      })
       .finally(() => { if (request === appointmentsRequest.current) setLoading(false); });
   };
 
@@ -869,58 +888,42 @@ export default function PetshopAgendaPage() {
   };
 
   // Filtragem dos atendimentos
-  const filteredItems = useMemo(() => {
-    return items.filter(item => {
-      // Busca textual
-      if (searchTerm.trim()) {
-        const term = searchTerm.toLowerCase();
-        const petName = (item.pet?.name || '').toLowerCase();
-        const tutorName = (item.customer?.name || '').toLowerCase();
-        const profName = (item.professional?.name || '').toLowerCase();
-        const svcNames = item.services?.map(s => s.nameSnapshot.toLowerCase()).join(' ') || '';
-        if (!petName.includes(term) && !tutorName.includes(term) && !profName.includes(term) && !svcNames.includes(term)) {
-          return false;
-        }
-      }
+  const filterCriteria = useMemo(
+    () => ({
+      searchTerm,
+      selectedProfessional,
+      selectedService,
+      selectedStatus,
+      selectedType,
+      selectedPayment,
+      selectedTaxi,
+      selectedSex,
+      selectedSize,
+      hideCompleted,
+    }),
+    [
+      searchTerm,
+      selectedProfessional,
+      selectedService,
+      selectedStatus,
+      selectedType,
+      selectedPayment,
+      selectedTaxi,
+      selectedSex,
+      selectedSize,
+      hideCompleted,
+    ],
+  );
 
-      // Profissional
-      if (selectedProfessional !== 'all') {
-        if (item.professional?.id !== selectedProfessional && item.professionalId !== selectedProfessional) return false;
-      }
+  const filteredItems = useMemo(
+    () => filterAgendaAppointments(items, filterCriteria),
+    [items, filterCriteria],
+  );
 
-      // Serviço
-      if (selectedService !== 'all') {
-        const hasSvc = item.services?.some(s => s.serviceId === selectedService || s.id === selectedService);
-        if (!hasSvc) return false;
-      }
-
-      // Ocultar concluídos e cancelados
-      if (hideCompleted && (item.status === 'delivered' || item.status === 'cancelled')) {
-        return false;
-      }
-
-      // Status
-      if (selectedStatus !== 'all') {
-        if (selectedStatus === 'in_progress') {
-          if (!['checked_in', 'bathing', 'grooming', 'finishing'].includes(item.status)) return false;
-        } else if (item.status !== selectedStatus) {
-          return false;
-        }
-      }
-
-      // Sexo (Macho / Fêmea)
-      if (selectedSex !== 'all') {
-        if (item.pet?.sex !== selectedSex) return false;
-      }
-
-      // Porte do Animal
-      if (selectedSize !== 'all') {
-        if (normalizeSizeKey(item.pet?.size) !== selectedSize) return false;
-      }
-
-      return true;
-    });
-  }, [items, searchTerm, selectedProfessional, selectedService, selectedStatus, selectedSex, selectedSize, hideCompleted]);
+  const filterSummary = useMemo(
+    () => summarizeAgendaFilters(items, filterCriteria),
+    [items, filterCriteria],
+  );
 
   // Agrupamento por dia (para visualização em colunas na semana)
   const completedCount = useMemo(
@@ -1364,6 +1367,7 @@ export default function PetshopAgendaPage() {
       setItems(current => current.map(row => row.id === item.id ? visibleUpdate : row));
       setSelectedAppointment(visibleUpdate);
       setExpandedManagementId(null);
+      setReopenModalTarget(null);
       setReopenReason('');
       toast.success(`${item.pet.name} reaberto para correção. O histórico e os pagamentos anteriores foram preservados.`);
     } catch (error: any) {
@@ -1575,6 +1579,169 @@ export default function PetshopAgendaPage() {
       </span>
     );
   };
+
+  const renderPackageBadge = (appointment: Appointment, compact = true) => {
+    if (!isPackageCoveredAppointment(appointment)) return null;
+    const pendingPkg = getPendingPackageContract(appointment);
+    if (pendingPkg) {
+      return (
+        <span
+          title={`Pacote com pagamento pendente no caixa: ${pendingPkg.planNameSnapshot}`}
+          className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-amber-200 bg-amber-50/90 font-semibold text-amber-800 ${
+            compact ? 'px-1.5 py-0.5 text-[10px]' : 'px-2 py-0.5 text-[11px]'
+          }`}
+        >
+          <PackageCheck size={compact ? 10 : 11} className="text-amber-600" aria-hidden="true" />
+          <span>Pacote pendente</span>
+        </span>
+      );
+    }
+    return (
+      <span
+        title="Serviço coberto por pacote de cliente"
+        className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-zinc-200 bg-zinc-50 font-medium text-zinc-700 ${
+          compact ? 'px-1.5 py-0.5 text-[10px]' : 'px-2 py-0.5 text-[11px]'
+        }`}
+      >
+        <PackageCheck size={compact ? 10 : 11} className="text-zinc-500" aria-hidden="true" />
+        <span>Pacote</span>
+      </span>
+    );
+  };
+
+  const quickFilterPills = (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <button
+        type="button"
+        onClick={() => {
+          setSelectedType('all');
+          setSelectedPayment('all');
+          setSelectedTaxi('all');
+        }}
+        className={`inline-flex h-8 items-center gap-1 rounded-full px-3 text-[11px] font-bold transition cursor-pointer whitespace-nowrap ${
+          selectedType === 'all' && selectedPayment === 'all' && selectedTaxi === 'all'
+            ? 'bg-teal-700 text-white shadow-2xs'
+            : 'border border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50'
+        }`}
+      >
+        <span>Todos</span>
+        <span className="opacity-80 tabular-nums">({filterSummary.allCount})</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => setSelectedType(curr => (curr === 'standalone' ? 'all' : 'standalone'))}
+        aria-pressed={selectedType === 'standalone'}
+        className={`inline-flex h-8 items-center gap-1 rounded-full px-3 text-[11px] font-bold transition cursor-pointer whitespace-nowrap ${
+          selectedType === 'standalone'
+            ? 'bg-teal-700 text-white shadow-2xs'
+            : 'border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
+        }`}
+      >
+        <span>Somente Avulsos</span>
+        <span className="opacity-80 tabular-nums">({filterSummary.standaloneCount})</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => setSelectedType(curr => (curr === 'package' ? 'all' : 'package'))}
+        aria-pressed={selectedType === 'package'}
+        className={`inline-flex h-8 items-center gap-1 rounded-full px-3 text-[11px] font-bold transition cursor-pointer whitespace-nowrap ${
+          selectedType === 'package'
+            ? 'bg-teal-700 text-white shadow-2xs'
+            : 'border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
+        }`}
+      >
+        <PackageCheck size={12} aria-hidden="true" />
+        <span>Somente Pacotes</span>
+        <span className="opacity-80 tabular-nums">({filterSummary.packageCount})</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => setSelectedPayment(curr => (curr === 'paid' ? 'all' : 'paid'))}
+        aria-pressed={selectedPayment === 'paid'}
+        className={`inline-flex h-8 items-center gap-1 rounded-full px-3 text-[11px] font-bold transition cursor-pointer whitespace-nowrap ${
+          selectedPayment === 'paid'
+            ? 'bg-emerald-700 text-white shadow-2xs'
+            : 'border border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100/70'
+        }`}
+      >
+        <Check size={12} strokeWidth={2.5} aria-hidden="true" />
+        <span>Pagos</span>
+        <span className="opacity-85 tabular-nums">({filterSummary.paidCount})</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() =>
+          setSelectedPayment(curr => (curr === 'pending_standalone' ? 'all' : 'pending_standalone'))
+        }
+        aria-pressed={selectedPayment === 'pending_standalone'}
+        title="Ver serviços e adicionais avulsos ainda não pagos no período"
+        className={`inline-flex h-8 items-center gap-1 rounded-full px-3 text-[11px] font-bold transition cursor-pointer whitespace-nowrap ${
+          selectedPayment === 'pending_standalone'
+            ? 'bg-amber-600 text-white shadow-2xs'
+            : 'border border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100'
+        }`}
+      >
+        <CreditCard size={12} aria-hidden="true" />
+        <span>Avulsos pendentes</span>
+        <span className="opacity-90 tabular-nums">
+          ({filterSummary.pendingStandaloneCount}
+          {filterSummary.pendingStandaloneTotal > 0 ? ` · ${money(filterSummary.pendingStandaloneTotal)}` : ''})
+        </span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => setSelectedPayment(curr => (curr === 'pending_any' ? 'all' : 'pending_any'))}
+        aria-pressed={selectedPayment === 'pending_any'}
+        title="Ver todos com pagamento pendente (avulsos ou pacotes pendentes)"
+        className={`inline-flex h-8 items-center gap-1 rounded-full px-3 text-[11px] font-bold transition cursor-pointer whitespace-nowrap ${
+          selectedPayment === 'pending_any'
+            ? 'bg-rose-700 text-white shadow-2xs'
+            : 'border border-rose-200 bg-rose-50/70 text-rose-800 hover:bg-rose-100/70'
+        }`}
+      >
+        <span>Todos pendentes</span>
+        <span className="opacity-85 tabular-nums">({filterSummary.pendingAnyCount})</span>
+      </button>
+
+      {(filterSummary.pendingPackageCount > 0 || selectedPayment === 'pending_package') && (
+        <button
+          type="button"
+          onClick={() =>
+            setSelectedPayment(curr => (curr === 'pending_package' ? 'all' : 'pending_package'))
+          }
+          aria-pressed={selectedPayment === 'pending_package'}
+          className={`inline-flex h-8 items-center gap-1 rounded-full px-3 text-[11px] font-bold transition cursor-pointer whitespace-nowrap ${
+            selectedPayment === 'pending_package'
+              ? 'bg-amber-700 text-white shadow-2xs'
+              : 'border border-amber-200 bg-white text-amber-800 hover:bg-amber-50'
+          }`}
+        >
+          <span>Pacote pendente</span>
+          <span className="opacity-85 tabular-nums">({filterSummary.pendingPackageCount})</span>
+        </button>
+      )}
+
+      <button
+        type="button"
+        onClick={() => setSelectedTaxi(curr => (curr === 'with_taxi' ? 'all' : 'with_taxi'))}
+        aria-pressed={selectedTaxi === 'with_taxi'}
+        className={`inline-flex h-8 items-center gap-1 rounded-full px-3 text-[11px] font-bold transition cursor-pointer whitespace-nowrap ${
+          selectedTaxi === 'with_taxi'
+            ? 'bg-amber-600 text-white shadow-2xs'
+            : 'border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
+        }`}
+      >
+        <Car size={12} aria-hidden="true" />
+        <span>Táxi Dog</span>
+        <span className="opacity-80 tabular-nums">({filterSummary.withTaxiCount})</span>
+      </button>
+    </div>
+  );
 
   // Badge visual de status dos cards
   const renderStatusBadge = (status: string, appointment?: Appointment, compact = false) => {
@@ -1812,10 +1979,41 @@ export default function PetshopAgendaPage() {
           )}
         </div>
 
-        {/* Dropdowns em Grid 2x2 (Profissional, Serviço, Status e Ocultar Concluídos) */}
+        {/* Dropdowns em Grid 2x2 (Tipo, Pagamento, Status, Profissional, Serviço, Táxi Dog, Porte e Ocultar Concluídos) */}
         <div className="grid grid-cols-2 gap-2">
           <div className="relative">
             <select
+              aria-label="Filtrar por tipo de atendimento"
+              value={selectedType}
+              onChange={e => setSelectedType(e.target.value as AgendaTypeFilter)}
+              className="h-10 w-full cursor-pointer appearance-none rounded-xl border border-zinc-200 bg-white px-3 pr-8 text-xs font-medium text-zinc-700 outline-none shadow-2xs"
+            >
+              <option value="all">Tipo: Todos</option>
+              <option value="standalone">Somente Avulsos</option>
+              <option value="package">Somente Pacotes</option>
+            </select>
+            <ChevronRight size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 rotate-90 text-zinc-400 pointer-events-none" />
+          </div>
+
+          <div className="relative">
+            <select
+              aria-label="Filtrar por situação de pagamento"
+              value={selectedPayment}
+              onChange={e => setSelectedPayment(e.target.value as AgendaPaymentFilter)}
+              className="h-10 w-full cursor-pointer appearance-none rounded-xl border border-zinc-200 bg-white px-3 pr-8 text-xs font-medium text-zinc-700 outline-none shadow-2xs"
+            >
+              <option value="all">Pagamento: Todos</option>
+              <option value="pending_standalone">Avulsos pendentes</option>
+              <option value="pending_any">Todos pendentes</option>
+              <option value="pending_package">Pacote pendente</option>
+              <option value="paid">Pagos</option>
+            </select>
+            <ChevronRight size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 rotate-90 text-zinc-400 pointer-events-none" />
+          </div>
+
+          <div className="relative">
+            <select
+              aria-label="Filtrar por profissional"
               value={selectedProfessional}
               onChange={e => setSelectedProfessional(e.target.value)}
               className="h-10 w-full cursor-pointer appearance-none rounded-xl border border-zinc-200 bg-white px-3 pr-8 text-xs font-medium text-zinc-700 outline-none shadow-2xs"
@@ -1832,6 +2030,7 @@ export default function PetshopAgendaPage() {
 
           <div className="relative">
             <select
+              aria-label="Filtrar por serviço"
               value={selectedService}
               onChange={e => setSelectedService(e.target.value)}
               className="h-10 w-full cursor-pointer appearance-none rounded-xl border border-zinc-200 bg-white px-3 pr-8 text-xs font-medium text-zinc-700 outline-none shadow-2xs"
@@ -1848,6 +2047,7 @@ export default function PetshopAgendaPage() {
 
           <div className="relative">
             <select
+              aria-label="Filtrar por status operacional"
               value={selectedStatus}
               onChange={e => setSelectedStatus(e.target.value)}
               className="h-10 w-full cursor-pointer appearance-none rounded-xl border border-zinc-200 bg-white px-3 pr-8 text-xs font-medium text-zinc-700 outline-none shadow-2xs"
@@ -1856,9 +2056,40 @@ export default function PetshopAgendaPage() {
               <option value="scheduled">Agendado</option>
               <option value="in_progress">Em atendimento</option>
               <option value="ready">Pronto</option>
-              <option value="requested">Pendente</option>
+              <option value="requested">Confirm. pendente</option>
               <option value="delivered">Concluído</option>
               <option value="cancelled">Cancelado</option>
+            </select>
+            <ChevronRight size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 rotate-90 text-zinc-400 pointer-events-none" />
+          </div>
+
+          <div className="relative">
+            <select
+              aria-label="Filtrar por Táxi Dog"
+              value={selectedTaxi}
+              onChange={e => setSelectedTaxi(e.target.value as AgendaTaxiFilter)}
+              className="h-10 w-full cursor-pointer appearance-none rounded-xl border border-zinc-200 bg-white px-3 pr-8 text-xs font-medium text-zinc-700 outline-none shadow-2xs"
+            >
+              <option value="all">Táxi Dog: Todos</option>
+              <option value="with_taxi">Com Táxi Dog</option>
+              <option value="without_taxi">Sem Táxi Dog</option>
+            </select>
+            <ChevronRight size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 rotate-90 text-zinc-400 pointer-events-none" />
+          </div>
+
+          <div className="relative">
+            <select
+              aria-label="Filtrar por porte do pet"
+              value={selectedSize}
+              onChange={e => setSelectedSize(e.target.value)}
+              className="h-10 w-full cursor-pointer appearance-none rounded-xl border border-zinc-200 bg-white px-3 pr-8 text-xs font-medium text-zinc-700 outline-none shadow-2xs"
+            >
+              <option value="all">Porte: Todos</option>
+              <option value="mini">Mini</option>
+              <option value="small">Pequeno (P)</option>
+              <option value="medium">Médio (M)</option>
+              <option value="large">Grande (G)</option>
+              <option value="giant">Gigante (GG)</option>
             </select>
             <ChevronRight size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 rotate-90 text-zinc-400 pointer-events-none" />
           </div>
@@ -1884,25 +2115,44 @@ export default function PetshopAgendaPage() {
           </button>
         </div>
 
-        {/* Botão Limpar Filtros (quando algum filtro está ativo) */}
-        {(searchTerm || selectedProfessional !== 'all' || selectedService !== 'all' || selectedStatus !== 'all') && (
-          <div className="flex justify-end">
+        {/* Pílulas rápidas + Acesso rápido A receber (60 dias) */}
+        <div className="space-y-2">
+          {quickFilterPills}
+          {(hasActiveFilters || !isRestrictedStaff || filterSummary.hiddenDeliveredPendingCount > 0) && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {!isRestrictedStaff && (
+                <button
+                  type="button"
+                  onClick={() => setOpenPendingReceivables(true)}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 text-xs font-bold text-amber-900 hover:bg-amber-100 transition cursor-pointer shadow-2xs"
+                >
+                  <Coins size={14} aria-hidden="true" />
+                  <span>Ver avulsos pendentes (60 dias)</span>
+                </button>
+              )}
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={clearAllFilters}
+                  title="Limpar todos os filtros"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-teal-200 bg-teal-50 px-3 text-xs font-semibold text-teal-700 hover:bg-teal-100 transition cursor-pointer shadow-2xs ml-auto"
+                >
+                  <RotateCcw size={13} />
+                  <span>Limpar filtros</span>
+                </button>
+              )}
+            </div>
+          )}
+          {filterSummary.hiddenDeliveredPendingCount > 0 && (
             <button
               type="button"
-              onClick={() => {
-                setSearchTerm('');
-                setSelectedProfessional('all');
-                setSelectedService('all');
-                setSelectedStatus('all');
-              }}
-              title="Limpar todos os filtros"
-              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-teal-200 bg-teal-50 px-3 text-xs font-semibold text-teal-700 hover:bg-teal-100 transition cursor-pointer shadow-2xs"
+              onClick={() => setHideCompleted(false)}
+              className="w-full rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-left text-[11px] font-semibold text-amber-900 hover:bg-amber-100 transition cursor-pointer"
             >
-              <RotateCcw size={13} />
-              <span>Limpar filtros</span>
+              Há {filterSummary.hiddenDeliveredPendingCount} atendimento(s) concluído(s) com saldo avulso pendente oculto(s) por &quot;Ocultar concluídos&quot;. Toque aqui para exibir.
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       {/* 4. Barra de Navegação Desktop (2 linhas alinhadas: Data/Filtros em cima, Visualização/Ocultar concluídos embaixo) */}
@@ -2004,6 +2254,7 @@ export default function PetshopAgendaPage() {
             {/* Status */}
             <div className="relative">
               <select
+                aria-label="Filtrar por status operacional"
                 value={selectedStatus}
                 onChange={e => setSelectedStatus(e.target.value)}
                 className="h-10 cursor-pointer rounded-xl border border-zinc-200 bg-white px-2.5 text-xs font-medium text-zinc-700 outline-none hover:bg-zinc-50"
@@ -2012,15 +2263,32 @@ export default function PetshopAgendaPage() {
                 <option value="scheduled">Agendado</option>
                 <option value="in_progress">Em atendimento</option>
                 <option value="ready">Pronto</option>
-                <option value="requested">Pendente</option>
+                <option value="requested">Confirm. pendente</option>
                 <option value="delivered">Concluído</option>
                 <option value="cancelled">Cancelado</option>
+              </select>
+            </div>
+
+            {/* Porte */}
+            <div className="relative">
+              <select
+                aria-label="Filtrar por porte do pet"
+                value={selectedSize}
+                onChange={e => setSelectedSize(e.target.value)}
+                className="h-10 cursor-pointer rounded-xl border border-zinc-200 bg-white px-2.5 text-xs font-medium text-zinc-700 outline-none hover:bg-zinc-50"
+              >
+                <option value="all">Porte</option>
+                <option value="mini">Mini</option>
+                <option value="small">Pequeno (P)</option>
+                <option value="medium">Médio (M)</option>
+                <option value="large">Grande (G)</option>
+                <option value="giant">Gigante (GG)</option>
               </select>
             </div>
           </div>
         </div>
 
-        {/* Linha 2: Modos de Visualização à esquerda | Ocultar Concluídos + Limpar Filtros alinhados à direita */}
+        {/* Linha 2: Modos de Visualização à esquerda | Tipo, Pagamento, Táxi, Ocultar Concluídos + Limpar Filtros à direita */}
         <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-zinc-100">
           {/* Seletor Segmentado de Visualização (Dia, Semana, Timeline, Profissionais) */}
           <div className="flex items-center overflow-x-auto no-scrollbar max-w-full rounded-xl border border-zinc-200 bg-zinc-100/80 p-1">
@@ -2062,7 +2330,45 @@ export default function PetshopAgendaPage() {
             </button>
           </div>
 
-          <div className="flex items-center gap-2 ml-auto">
+          <div className="flex flex-wrap items-center gap-2 ml-auto">
+            {/* Tipo: Avulso vs Pacote */}
+            <select
+              aria-label="Filtrar por tipo de atendimento"
+              value={selectedType}
+              onChange={e => setSelectedType(e.target.value as AgendaTypeFilter)}
+              className="h-9 cursor-pointer rounded-xl border border-zinc-200 bg-white px-2.5 text-xs font-semibold text-zinc-700 outline-none hover:bg-zinc-50"
+            >
+              <option value="all">Tipo: Todos</option>
+              <option value="standalone">Somente Avulsos</option>
+              <option value="package">Somente Pacotes</option>
+            </select>
+
+            {/* Pagamento */}
+            <select
+              aria-label="Filtrar por situação de pagamento"
+              value={selectedPayment}
+              onChange={e => setSelectedPayment(e.target.value as AgendaPaymentFilter)}
+              className="h-9 cursor-pointer rounded-xl border border-zinc-200 bg-white px-2.5 text-xs font-semibold text-zinc-700 outline-none hover:bg-zinc-50"
+            >
+              <option value="all">Pagamento: Todos</option>
+              <option value="pending_standalone">Avulsos pendentes</option>
+              <option value="pending_any">Todos pendentes</option>
+              <option value="pending_package">Pacote pendente</option>
+              <option value="paid">Pagos</option>
+            </select>
+
+            {/* Táxi Dog */}
+            <select
+              aria-label="Filtrar por Táxi Dog"
+              value={selectedTaxi}
+              onChange={e => setSelectedTaxi(e.target.value as AgendaTaxiFilter)}
+              className="h-9 cursor-pointer rounded-xl border border-zinc-200 bg-white px-2.5 text-xs font-semibold text-zinc-700 outline-none hover:bg-zinc-50"
+            >
+              <option value="all">Táxi Dog: Todos</option>
+              <option value="with_taxi">Com Táxi Dog</option>
+              <option value="without_taxi">Sem Táxi Dog</option>
+            </select>
+
             {/* Alternar Ocultar Concluídos */}
             <button
               type="button"
@@ -2085,23 +2391,56 @@ export default function PetshopAgendaPage() {
               )}
             </button>
 
-            {/* Botão de Limpar Filtros */}
-            {(searchTerm || selectedProfessional !== 'all' || selectedService !== 'all' || selectedStatus !== 'all' || selectedSex !== 'all' || selectedSize !== 'all') && (
+            {!isRestrictedStaff && (
               <button
                 type="button"
-                onClick={() => {
-                  setSearchTerm('');
-                  setSelectedProfessional('all');
-                  setSelectedService('all');
-                  setSelectedStatus('all');
-                  setSelectedSex('all');
-                  setSelectedSize('all');
-                }}
+                onClick={() => setOpenPendingReceivables(true)}
+                title="Abrir lista de todos os serviços e extras avulsos não pagos nos últimos 60 dias"
+                className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 text-xs font-bold text-amber-900 hover:bg-amber-100 transition cursor-pointer"
+              >
+                <Coins size={14} aria-hidden="true" />
+                <span>A receber (60d)</span>
+              </button>
+            )}
+
+            {/* Botão de Limpar Filtros */}
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={clearAllFilters}
                 title="Limpar todos os filtros"
                 className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-teal-200 bg-teal-50 px-3 text-xs font-semibold text-teal-700 hover:bg-teal-100 transition cursor-pointer"
               >
                 <RotateCcw size={14} />
                 <span>Limpar filtros</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Linha 3: Pílulas Rápidas de 1 Clique + Contadores Financeiros */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-100">
+          {quickFilterPills}
+
+          <div className="flex flex-wrap items-center gap-2 ml-auto text-xs">
+            {(hasActiveFilters || hideCompleted) && (
+              <span className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[11px] font-semibold text-zinc-600 tabular-nums">
+                Exibindo <strong className="text-zinc-900">{filteredItems.length}</strong> de{' '}
+                <strong className="text-zinc-900">{items.length}</strong>
+              </span>
+            )}
+            {filterSummary.filteredPendingStandaloneTotal > 0 && (
+              <span className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-900 tabular-nums">
+                Saldo avulso exibido: {money(filterSummary.filteredPendingStandaloneTotal)}
+              </span>
+            )}
+            {filterSummary.hiddenDeliveredPendingCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setHideCompleted(false)}
+                className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100 transition cursor-pointer"
+              >
+                {filterSummary.hiddenDeliveredPendingCount} concluído(s) avulso(s) oculto(s) · Exibir
               </button>
             )}
           </div>
@@ -2294,10 +2633,7 @@ export default function PetshopAgendaPage() {
                             item.services,
                             item.stageHistory,
                           );
-                          const isPackageCovered = item.services?.some(
-                            s => s.coverageStatus === 'reserved' || s.coverageStatus === 'consumed',
-                          );
-                          const hasFooterTags = Boolean(item.isPaid || isPackageCovered || hasServiceSwap || item.transport?.enabled || amountToCharge(item) > 0);
+                          const hasFooterTags = Boolean(item.isPaid || isPackageCoveredAppointment(item) || hasServiceSwap || item.transport?.enabled || amountToCharge(item) > 0);
 
                           return (
                             <article
@@ -2392,15 +2728,7 @@ export default function PetshopAgendaPage() {
                                 <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-zinc-100 pt-1.5">
                                   {renderPaidBadge(item, true)}
                                   {renderChargeBadge(item)}
-                                  {isPackageCovered && (
-                                    <span
-                                      title="Serviço coberto por pacote de cliente"
-                                      className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 text-[10px] font-medium text-zinc-700"
-                                    >
-                                      <PackageCheck size={10} className="text-zinc-500" aria-hidden="true" />
-                                      <span>Pacote</span>
-                                    </span>
-                                  )}
+                                  {renderPackageBadge(item, true)}
                                   {hasServiceSwap && (
                                     <span
                                       title={swapLabel || 'Serviço do pacote foi trocado neste atendimento'}
@@ -2592,7 +2920,6 @@ export default function PetshopAgendaPage() {
                 const avulsoTotal = item.services
                   .filter(s => s.coverageStatus !== 'reserved' && s.coverageStatus !== 'consumed' && !isPackageSwapDiffService(s))
                   .reduce((sum, s) => sum + Math.max(0, Number(s.priceSnapshot || 0) - Number(s.coveredAmount || 0)), 0);
-                const isPackageCovered = item.services.some(s => s.coverageStatus === 'reserved' || s.coverageStatus === 'consumed');
                 const visibleServicesLabel = displayServices.map(s => formatSwapText(s.nameSnapshot)).join(' + ') || 'Serviço';
                 const needsPaymentNow = ['ready', 'delivered'].includes(item.status) && amountToCharge(item) > 0;
                 const earlyAddonPayment = !needsPaymentNow && canChargeExtraEarly(item);
@@ -2718,11 +3045,7 @@ export default function PetshopAgendaPage() {
                           {renderStatusBadge(item.status, item, false)}
                           {renderChargeBadge(item)}
                           {renderPaidBadge(item, true)}
-                          {isPackageCovered && (
-                            <span className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-[11px] font-medium text-zinc-700 whitespace-nowrap">
-                              <PackageCheck size={11} className="text-zinc-500" aria-hidden="true" /> Pacote
-                            </span>
-                          )}
+                          {renderPackageBadge(item, false)}
                           {hasServiceSwap && (
                             <span
                               title={swapLabel || 'Serviço do pacote foi trocado neste atendimento'}
@@ -3116,6 +3439,7 @@ export default function PetshopAgendaPage() {
                             {renderStatusBadge(item.status, item)}
                             {renderPaidBadge(item, true)}
                             {renderChargeBadge(item)}
+                            {renderPackageBadge(item, true)}
                           </button>
                         );
                       })}
@@ -3180,6 +3504,7 @@ export default function PetshopAgendaPage() {
                               {renderStatusBadge(item.status, item)}
                               {renderPaidBadge(item, true)}
                               {renderChargeBadge(item)}
+                              {renderPackageBadge(item, true)}
                               {hasServiceSwap && (
                                 <span
                                   title={swapLabel || 'Serviço trocado'}
@@ -3204,6 +3529,15 @@ export default function PetshopAgendaPage() {
       {/* 8. MODAL DE DETALHES DO ATENDIMENTO (Ao Clicar em Qualquer Card) */}
       {selectedAppointment && (
         <Modal
+          suspended={Boolean(
+            reversePaymentOpen ||
+            reopenModalTarget ||
+            appointmentToCancel ||
+            appointmentToReschedule ||
+            exchangeTarget ||
+            stageModalItem ||
+            paymentItem,
+          )}
           title={`Atendimento · ${selectedAppointment.pet?.name}`}
           onClose={() => setSelectedAppointment(null)}
         >
@@ -3225,10 +3559,14 @@ export default function PetshopAgendaPage() {
                 </p>
               </div>
             </div>
-            {appointmentPayment && <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm">
-              <div><strong className="text-emerald-900">Pagamento registrado: {money(appointmentPayment.total)}</strong><p className="text-xs text-emerald-800">PIX e cartão exigem devolução pelo meio de pagamento.</p></div>
-              <button type="button" className="min-h-11 rounded-lg border border-emerald-300 bg-white px-3 font-semibold text-emerald-900 hover:bg-emerald-100" onClick={() => setReversePaymentOpen(true)}>Estornar pagamento</button>
-            </div>}
+            {appointmentPayment && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm">
+                <div>
+                  <strong className="text-emerald-900">Pagamento registrado: {money(appointmentPayment.total)}</strong>
+                  <p className="text-xs text-emerald-800">Caso tenha marcado como pago por engano, utilize o botão Estornar pago no rodapé.</p>
+                </div>
+              </div>
+            )}
 
             {/* Barra de Etapas Dinâmicas Configuradas para este Atendimento */}
             {(() => {
@@ -3477,6 +3815,29 @@ export default function PetshopAgendaPage() {
                   const coveredValue = Number(svc.coveredAmount || 0);
                   const isBundledIntoPackage =
                     !isCovered && coveredValue > 0 && coveredValue >= Number(svc.priceSnapshot || 0) - 0.009;
+                  const pkgMeta =
+                    (svc.customerPackageId &&
+                      linkedPackageContracts.find(c => c.id === svc.customerPackageId)) ||
+                    svc.customerPackage;
+                  const isPostPaymentExtra = Boolean(
+                    appointmentPayment?.paidAt &&
+                      selectedAppointment.stageHistory?.some(
+                        h =>
+                          h.kind === 'service_added' &&
+                          h.appointmentServiceId === svc.id &&
+                          new Date(h.at).getTime() > new Date(appointmentPayment.paidAt).getTime(),
+                      ),
+                  );
+                  const canEditPrice =
+                    !['cancelled', 'no_show'].includes(selectedAppointment.status) &&
+                    !isComboChild &&
+                    !isComboParent &&
+                    !isCovered &&
+                    !svc.chargedSaleId &&
+                    (isBundledIntoPackage
+                      ? !pkgMeta || (pkgMeta.status === 'active' && pkgMeta.paymentStatus === 'pending')
+                      : selectedAppointment.status !== 'delivered' &&
+                        ((!appointmentPayment && !selectedAppointment.isPaid) || isPostPaymentExtra));
                   const canExchange =
                     !isComboChild &&
                     !isComboParent &&
@@ -3592,6 +3953,30 @@ export default function PetshopAgendaPage() {
                             className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-semibold text-sky-800 hover:bg-sky-100 transition cursor-pointer"
                           >
                             <RefreshCw size={11} /> Trocar serviço
+                          </button>
+                        )}
+                        {canEditPrice && (
+                          <button
+                            type="button"
+                            disabled={savingExtraService}
+                            onClick={() =>
+                              setEditPriceTarget({
+                                appointmentId: selectedAppointment.id,
+                                serviceRowId: svc.id,
+                                serviceName: formatSwapText(svc.nameSnapshot),
+                                petName: selectedAppointment.pet?.name || 'Pet',
+                                currentAmount: isBundledIntoPackage
+                                  ? coveredValue
+                                  : Number(svc.priceSnapshot || 0),
+                                isBundledIntoPackage,
+                                packageName: pkgMeta?.planNameSnapshot || null,
+                              })
+                            }
+                            title="Editar valor deste item"
+                            aria-label={`Editar valor de ${formatSwapText(svc.nameSnapshot)}`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 transition cursor-pointer"
+                          >
+                            <Pencil size={11} /> Editar valor
                           </button>
                         )}
                         {canRemove && (
@@ -4004,6 +4389,8 @@ export default function PetshopAgendaPage() {
                               ? 'bg-amber-50/70 border-amber-200 text-amber-950'
                               : h.kind === 'service_swapped'
                               ? 'bg-indigo-50/40 border-indigo-200 text-zinc-900'
+                              : h.kind === 'service_value_updated'
+                              ? 'bg-amber-50/50 border-amber-200 text-zinc-900'
                               : 'bg-white border-zinc-200 text-zinc-800'
                           }`}
                         >
@@ -4011,6 +4398,9 @@ export default function PetshopAgendaPage() {
                             <div className="flex items-center gap-1.5 flex-wrap">
                               {h.kind === 'service_swapped' && (
                                 <RefreshCw size={13} className="shrink-0 text-indigo-700" aria-hidden="true" />
+                              )}
+                              {h.kind === 'service_value_updated' && (
+                                <Pencil size={12} className="shrink-0 text-amber-700" aria-hidden="true" />
                               )}
                               <strong className="font-bold">{stageLabel}</strong>
                               <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${badge.cls}`}>
@@ -4123,6 +4513,17 @@ export default function PetshopAgendaPage() {
                             <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${statusMeta.cls}`}>
                               {statusMeta.label}
                             </span>
+                            {pkg.status !== 'cancelled' && (
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                                  pkg.paymentStatus === 'paid'
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                    : 'bg-amber-50 text-amber-800 border border-amber-200'
+                                }`}
+                              >
+                                {pkg.paymentStatus === 'paid' ? 'Pago' : 'Pendente Caixa'}
+                              </span>
+                            )}
                           </div>
                           <p className="text-[11px] text-zinc-500 mt-0.5">
                             Vigência: {new Date(pkg.startDate).toLocaleDateString('pt-BR')} até{' '}
@@ -4314,27 +4715,86 @@ export default function PetshopAgendaPage() {
                 )}
               </div>
 
-              <div className={selectedAppointment.status === 'ready' ? 'contents' : 'flex items-center gap-2'}>
+              <div className={selectedAppointment.status === 'ready' ? 'contents' : 'flex flex-wrap items-center gap-2'}>
                 {selectedAppointment.status === 'delivered' ? (() => {
                   const deliveredPendingAddon = amountToCharge(selectedAppointment);
+                  const coveredByPkgOnly = selectedAppointment.services
+                    .filter(s => !s.comboParentId)
+                    .every(s => s.coverageStatus === 'reserved' || s.coverageStatus === 'consumed') &&
+                    !(
+                      selectedAppointment.transport?.enabled &&
+                      !selectedAppointment.transport.coveredByPackage &&
+                      Number(selectedAppointment.transport.fee || 0) > 0
+                    );
                   if (deliveredPendingAddon > 0) {
                     return (
-                      <button
-                        type="button"
-                        disabled={chargingId === selectedAppointment.id}
-                        onClick={() => handleChargeAppointment(selectedAppointment, false)}
-                        className="order-3 flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-xs font-bold text-white ring-2 ring-teal-400/40 transition hover:bg-teal-700 cursor-pointer active:scale-95"
-                        title="Cobrar diferença / serviço adicional deste atendimento no caixa"
-                      >
-                        {chargingId === selectedAppointment.id ? <Loader2 size={15} className="animate-spin" /> : <CreditCard size={15} />}
-                        <span>Cobrar adicional ({money(deliveredPendingAddon)})</span>
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          disabled={chargingId === selectedAppointment.id}
+                          onClick={() => handleChargeAppointment(selectedAppointment, false)}
+                          className="order-3 flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-xs font-bold text-white ring-2 ring-teal-400/40 transition hover:bg-teal-700 cursor-pointer active:scale-95"
+                          title="Cobrar diferença / serviço adicional deste atendimento no caixa"
+                        >
+                          {chargingId === selectedAppointment.id ? <Loader2 size={15} className="animate-spin" /> : <CreditCard size={15} />}
+                          <span>Cobrar adicional ({money(deliveredPendingAddon)})</span>
+                        </button>
+                        {appointmentPayment && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReverseReason('');
+                              setReversePaymentOpen(true);
+                            }}
+                            className="order-3 flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100 transition cursor-pointer"
+                            title="Estornar pagamento registrado e voltar para não pago"
+                          >
+                            <RotateCcw size={14} />
+                            <span>Estornar pago</span>
+                          </button>
+                        )}
+                      </>
                     );
                   }
                   return (
-                    <div className="flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2 text-xs font-bold text-emerald-800 shadow-2xs">
-                      <CheckCircle2 size={15} className="text-emerald-600" />
-                      <span>✓ Já Cobrado e Concluído</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-800 shadow-2xs">
+                        <CheckCircle2 size={15} className="text-emerald-600" />
+                        <span>
+                          {appointmentPayment
+                            ? '✓ Já Cobrado e Concluído'
+                            : coveredByPkgOnly
+                              ? '✓ Concluído (Pacote)'
+                              : '✓ Concluído'}
+                        </span>
+                      </div>
+                      {appointmentPayment ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReverseReason('');
+                            setReversePaymentOpen(true);
+                          }}
+                          className="flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100 transition cursor-pointer"
+                          title="Estornar pagamento e voltar para pendente de cobrança"
+                        >
+                          <RotateCcw size={14} />
+                          <span>Estornar pago</span>
+                        </button>
+                      ) : !isRestrictedStaff && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReopenReason('');
+                            setReopenModalTarget(selectedAppointment);
+                          }}
+                          className="flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100 transition cursor-pointer"
+                          title="Reabrir atendimento concluído para Pronto"
+                        >
+                          <RotateCcw size={14} />
+                          <span>Reabrir</span>
+                        </button>
+                      )}
                     </div>
                   );
                 })() : selectedAppointment.status === 'cancelled' ? (
@@ -4353,9 +4813,8 @@ export default function PetshopAgendaPage() {
                     </button>
                   </div>
                 ) : (() => {
+                  const pendingAmount = amountToCharge(selectedAppointment);
                   const canEarlyCharge = canChargeExtraEarly(selectedAppointment);
-                  const canTriggerFooterCharge =
-                    ['requested', 'scheduled', 'ready'].includes(selectedAppointment.status) || canEarlyCharge;
                   const footerPrepay =
                     !canEarlyCharge && ['requested', 'scheduled'].includes(selectedAppointment.status);
                   const footerAddonOnly =
@@ -4369,35 +4828,96 @@ export default function PetshopAgendaPage() {
                       !selectedAppointment.transport.coveredByPackage &&
                       Number(selectedAppointment.transport.fee || 0) > 0
                     );
+                  const isPackageSettled = allServicesCoveredByPkg && pendingAmount <= 0;
+                  const isPrepaidSettled = !isPackageSettled && Boolean(appointmentPayment || selectedAppointment.paidAmount != null || selectedAppointment.isPaid) && pendingAmount <= 0;
+                  const pendingPkg = isPackageSettled ? getPendingPackageContract(selectedAppointment) : null;
+                  const paidPkgContract = isPackageSettled
+                    ? linkedPackageContracts.find(pkg => pkg.paymentStatus === 'paid' && pkg.status !== 'cancelled') || null
+                    : null;
+                  const showChargeAction =
+                    selectedAppointment.status === 'ready' || pendingAmount > 0;
+                  const canTriggerFooterCharge =
+                    selectedAppointment.status === 'ready' ||
+                    (pendingAmount > 0 && (['requested', 'scheduled'].includes(selectedAppointment.status) || canEarlyCharge));
                   return (
-                    <button
-                      type="button"
-                      disabled={chargingId === selectedAppointment.id || !canTriggerFooterCharge}
-                      onClick={() => handleChargeAppointment(selectedAppointment, footerPrepay, footerAddonOnly)}
-                      className={`order-3 flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition shadow-sm cursor-pointer active:scale-95 disabled:opacity-50 ${
-                        canTriggerFooterCharge
-                          ? 'bg-teal-600 text-white hover:bg-teal-700 ring-2 ring-teal-400/40'
-                          : 'bg-zinc-800 text-white hover:bg-zinc-900'
-                      }`}
-                      title="Cobrar atendimento no Frente de Caixa (PDV) ou concluir via pacote"
-                    >
-                      {chargingId === selectedAppointment.id ? (
-                        <Loader2 size={15} className="animate-spin" />
-                      ) : selectedAppointment.status === 'ready' && allServicesCoveredByPkg ? (
-                        <PackageCheck size={15} />
-                      ) : (
-                        <CreditCard size={15} />
+                    <>
+                      {appointmentPayment && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReverseReason('');
+                            setReversePaymentOpen(true);
+                          }}
+                          className="order-3 flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100 transition cursor-pointer"
+                          title="Desfazer pagamento registrado neste atendimento"
+                        >
+                          <RotateCcw size={14} />
+                          <span>Estornar pago</span>
+                        </button>
                       )}
-                      <span>
-                        {selectedAppointment.status === 'ready' && amountToCharge(selectedAppointment) <= 0 && selectedAppointment.paidAmount != null
-                          ? 'Concluir entrega'
-                          : selectedAppointment.status === 'ready' && allServicesCoveredByPkg
-                          ? 'Concluir (Pacote)'
-                          : ['requested', 'scheduled'].includes(selectedAppointment.status) && !canEarlyCharge
-                          ? 'Cobrar agora'
-                          : `Cobrar ${money(amountToCharge(selectedAppointment))}`}
-                      </span>
-                    </button>
+                      {showChargeAction ? (
+                        <button
+                          type="button"
+                          disabled={chargingId === selectedAppointment.id || !canTriggerFooterCharge}
+                          onClick={() => handleChargeAppointment(selectedAppointment, footerPrepay, footerAddonOnly)}
+                          className={`order-3 flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition shadow-sm cursor-pointer active:scale-95 disabled:opacity-50 ${
+                            canTriggerFooterCharge
+                              ? 'bg-teal-600 text-white hover:bg-teal-700 ring-2 ring-teal-400/40'
+                              : 'bg-zinc-800 text-white hover:bg-zinc-900'
+                          }`}
+                          title="Cobrar atendimento no Frente de Caixa (PDV) ou concluir via pacote"
+                        >
+                          {chargingId === selectedAppointment.id ? (
+                            <Loader2 size={15} className="animate-spin" />
+                          ) : selectedAppointment.status === 'ready' && isPackageSettled ? (
+                            <PackageCheck size={15} />
+                          ) : (
+                            <CreditCard size={15} />
+                          )}
+                          <span>
+                            {selectedAppointment.status === 'ready' && isPackageSettled
+                              ? 'Concluir (Pacote)'
+                              : selectedAppointment.status === 'ready' && isPrepaidSettled
+                              ? 'Concluir entrega'
+                              : ['requested', 'scheduled'].includes(selectedAppointment.status) && !canEarlyCharge
+                              ? `Cobrar agora (${money(pendingAmount)})`
+                              : `Cobrar ${money(pendingAmount)}`}
+                          </span>
+                        </button>
+                      ) : isPrepaidSettled ? (
+                        <span className="order-3 inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-800">
+                          <CheckCircle2 size={14} className="text-emerald-600" />
+                          <span>Pago antecipado</span>
+                        </span>
+                      ) : isPackageSettled ? (
+                        pendingPkg ? (
+                          <button
+                            type="button"
+                            onClick={() => navigate(`/petshop/pacotes?contractId=${encodeURIComponent(pendingPkg.id)}`)}
+                            className="order-3 inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                            title="Pacote com pagamento pendente no caixa — abrir contrato"
+                          >
+                            <PackageCheck size={14} className="text-amber-700" />
+                            <span>Pacote pendente</span>
+                          </button>
+                        ) : paidPkgContract && !isRestrictedStaff && !appointmentPayment ? (
+                          <button
+                            type="button"
+                            onClick={() => navigate(`/petshop/pacotes?contractId=${encodeURIComponent(paidPkgContract.id)}`)}
+                            className="order-3 inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                            title="Atendimento pago dentro do pacote. Clique para abrir o contrato e voltar para pendente."
+                          >
+                            <RotateCcw size={14} />
+                            <span>Estornar no pacote</span>
+                          </button>
+                        ) : (
+                          <span className="order-3 inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-800">
+                            <PackageCheck size={14} className="text-emerald-600" />
+                            <span>Coberto pelo pacote</span>
+                          </span>
+                        )
+                      ) : null}
+                    </>
                   );
                 })()}
 
@@ -4415,31 +4935,164 @@ export default function PetshopAgendaPage() {
       )}
 
       {reversePaymentOpen && selectedAppointment && appointmentPayment && (
-        <Modal title={`Estornar pagamento · ${selectedAppointment.pet?.name || 'Atendimento'}`} onClose={() => { if (!reversingPayment) { setReversePaymentOpen(false); setReverseReason(''); } }} maxWidth="sm:max-w-lg">
+        <Modal
+          title={`Estornar pagamento · ${selectedAppointment.pet?.name || 'Atendimento'}`}
+          onClose={() => { if (!reversingPayment) { setReversePaymentOpen(false); setReverseReason(''); } }}
+          maxWidth="sm:max-w-lg"
+        >
           <form className="grid gap-4" onSubmit={async event => {
             event.preventDefault();
             if (reverseReason.trim().length < 15 || reversingPayment) return;
             setReversingPayment(true);
             try {
-              await api.post(`/petshop/appointments/${selectedAppointment.id}/reverse-payment`, { reason: reverseReason.trim() });
-              setAppointmentPayment(null);
-              setSelectedAppointment(curr => (curr ? { ...curr, isPaid: false, paidAmount: null, paidAt: null } : null));
+              const targetId = selectedAppointment.id;
+              await api.post(`/petshop/appointments/${targetId}/reverse-payment`, { reason: reverseReason.trim() });
+              const [freshList, nextPayRes] = await Promise.all([
+                loadAppointments(false),
+                api.get(`/petshop/appointments/${targetId}/payment`).catch(() => ({ data: null })),
+              ]);
+              setAppointmentPayment(nextPayRes?.data?.saleId ? nextPayRes.data : null);
+              const freshTarget = Array.isArray(freshList) ? freshList.find(item => item.id === targetId) : null;
+              if (freshTarget) {
+                setSelectedAppointment(freshTarget);
+              } else {
+                setSelectedAppointment(curr => (
+                  curr
+                    ? {
+                        ...curr,
+                        isPaid: false,
+                        paidAmount: null,
+                        paidAt: null,
+                        status: curr.status === 'delivered' ? 'ready' : curr.status,
+                      }
+                    : null
+                ));
+              }
               setReversePaymentOpen(false);
               setReverseReason('');
-              await loadAppointments(false);
-              toast.success('Venda cancelada no sistema. Confirme separadamente a devolução de PIX ou cartão ao cliente.');
+              toast.success('Pagamento estornado e atendimento reaberto para cobrança. Confira separadamente a devolução de PIX ou cartão.');
             } catch (error: any) {
               toast.error(error.response?.data?.message || 'Não foi possível estornar o pagamento.');
             } finally { setReversingPayment(false); }
           }}>
-            <p className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm font-medium text-amber-950">Venda de <strong>{money(appointmentPayment.total)}</strong>. Cancelar a venda aqui não devolve PIX ou cartão automaticamente. Após confirmar, faça e confira a devolução ao cliente no meio de pagamento.</p>
-            {appointmentPayment.nfceStatus === 'autorizada' && <p className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">Cancele primeiro a NFC-e autorizada na Gestão Fiscal.</p>}
-            <label className="grid gap-1 text-sm font-semibold text-zinc-800">Motivo do estorno
-              <textarea value={reverseReason} onChange={event => setReverseReason(event.target.value)} minLength={15} required rows={3} className="w-full rounded-lg border border-zinc-300 p-3 font-normal" placeholder="Descreva o motivo (mínimo de 15 caracteres)" />
-            </label>
+            <p className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs leading-5 font-medium text-amber-950">
+              Venda de <strong>{money(appointmentPayment.total)}</strong>. Ao confirmar, o atendimento deixa de constar como pago e fica aberto para nova cobrança (caso já estivesse concluído, volta para <strong>Pronto</strong>). Confira separadamente a devolução em PIX/cartão ao cliente.
+            </p>
+            {appointmentPayment.nfceStatus === 'autorizada' && (
+              <p className="rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs font-semibold text-rose-900">
+                Cancele primeiro a NFC-e autorizada na Gestão Fiscal.
+              </p>
+            )}
+            <div className="space-y-1.5">
+              <span className="block text-xs font-semibold text-zinc-800">Motivo rápido ou descrição (mínimo 15 caracteres) *</span>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  'Salvo como pago sem querer',
+                  'Forma de pagamento errada (corrigir)',
+                  'Cliente ainda vai pagar no caixa',
+                ].map(preset => (
+                  <button
+                    key={preset}
+                    type="button"
+                    disabled={reversingPayment}
+                    onClick={() => setReverseReason(preset)}
+                    className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                      reverseReason === preset
+                        ? 'border-amber-600 bg-amber-50 text-amber-900 font-semibold'
+                        : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              <textarea
+                value={reverseReason}
+                onChange={event => setReverseReason(event.target.value)}
+                minLength={15}
+                required
+                autoFocus
+                rows={3}
+                className="w-full rounded-lg border border-zinc-300 p-3 text-sm font-normal"
+                placeholder="Descreva o motivo (mínimo de 15 caracteres)"
+              />
+            </div>
             <div className="flex flex-wrap justify-end gap-2">
               <button type="button" className={secondaryButton} onClick={() => { setReversePaymentOpen(false); setReverseReason(''); }} disabled={reversingPayment}>Voltar</button>
-              <button type="submit" className="min-h-11 rounded-lg bg-rose-700 px-4 font-semibold text-white disabled:opacity-50" disabled={reversingPayment || reverseReason.trim().length < 15 || appointmentPayment.nfceStatus === 'autorizada'}>{reversingPayment ? 'Processando...' : 'Confirmar estorno'}</button>
+              <button type="submit" className="min-h-11 rounded-lg bg-rose-700 px-4 text-sm font-semibold text-white disabled:opacity-50 cursor-pointer" disabled={reversingPayment || reverseReason.trim().length < 15 || appointmentPayment.nfceStatus === 'autorizada'}>
+                {reversingPayment ? 'Processando...' : 'Confirmar estorno'}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {reopenModalTarget && (
+        <Modal
+          title={`Reabrir atendimento · ${reopenModalTarget.pet?.name || 'Pet'}`}
+          onClose={() => { if (!reopeningId) { setReopenModalTarget(null); setReopenReason(''); } }}
+          maxWidth="sm:max-w-lg"
+        >
+          <form
+            className="grid gap-4"
+            onSubmit={event => {
+              event.preventDefault();
+              void reopenAppointment(reopenModalTarget);
+            }}
+          >
+            <p className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs leading-5 text-amber-950">
+              Reabre este atendimento de <strong>Concluído</strong> para <strong>Pronto</strong>, permitindo corrigir cobrança, serviços ou Táxi Dog.
+            </p>
+            <div className="space-y-1.5">
+              <span className="block text-xs font-semibold text-zinc-800">Motivo da reabertura (mínimo 10 caracteres) *</span>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  'Marcado como concluído por engano',
+                  'Corrigir pagamento ou serviços',
+                  'Incluir Táxi Dog ou ajuste no atendimento',
+                ].map(preset => (
+                  <button
+                    key={preset}
+                    type="button"
+                    disabled={Boolean(reopeningId)}
+                    onClick={() => setReopenReason(preset)}
+                    className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                      reopenReason === preset
+                        ? 'border-amber-600 bg-amber-50 text-amber-900 font-semibold'
+                        : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              <input
+                value={reopenReason}
+                onChange={event => setReopenReason(event.target.value)}
+                minLength={10}
+                maxLength={300}
+                required
+                autoFocus
+                placeholder="Informe o motivo (mínimo 10 caracteres)"
+                className={inputClass}
+              />
+            </div>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                className={secondaryButton}
+                disabled={Boolean(reopeningId)}
+                onClick={() => { setReopenModalTarget(null); setReopenReason(''); }}
+              >
+                Voltar
+              </button>
+              <button
+                type="submit"
+                disabled={Boolean(reopeningId) || reopenReason.trim().length < 10}
+                className="min-h-11 rounded-lg bg-amber-800 px-4 text-sm font-semibold text-white hover:bg-amber-900 disabled:opacity-50 cursor-pointer"
+              >
+                {reopeningId === reopenModalTarget.id ? 'Reabrindo...' : 'Reabrir para Pronto'}
+              </button>
             </div>
           </form>
         </Modal>
@@ -5266,6 +5919,32 @@ export default function PetshopAgendaPage() {
           }
           void loadAppointments(false);
         }}
+      />
+      <EditAppointmentServicePriceModal
+        target={editPriceTarget}
+        onClose={() => setEditPriceTarget(null)}
+        onSuccess={(updatedAppointment, meta) => {
+          setEditPriceTarget(null);
+          if (updatedAppointment) {
+            const visibleUpdate = keepPaymentStatus(updatedAppointment, selectedAppointment || updatedAppointment);
+            setItems(curr => curr.map(row => (row.id === visibleUpdate.id ? visibleUpdate : row)));
+            setSelectedAppointment(curr => (curr?.id === visibleUpdate.id ? visibleUpdate : curr));
+          }
+          if (meta.isBundledIntoPackage) {
+            setLinkedPackageRefreshSeq(seq => seq + 1);
+          }
+          void loadAppointments(false);
+        }}
+      />
+      <PendingReceivablesModal
+        open={openPendingReceivables}
+        isRestrictedStaff={isRestrictedStaff}
+        chargingId={chargingId}
+        onClose={() => setOpenPendingReceivables(false)}
+        onOpenAppointment={apt => setSelectedAppointment(apt)}
+        onChargeAppointment={(apt, prepay, addonOnly) =>
+          handleChargeAppointment(apt, prepay, addonOnly)
+        }
       />
     </div>
   );
