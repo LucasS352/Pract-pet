@@ -146,6 +146,8 @@ export type PetService = {
     formattedRange: string;
   };
   _count?: { appointmentItems?: number; includedInCombos?: number };
+  scheduledOpenAppointmentsCount?: number;
+  protectedAppointmentsCount?: number;
 };
 
 export type PetshopStageKey = string;
@@ -415,7 +417,17 @@ export function resolveAppointmentSteps(apt?: Appointment | null): Array<{ key: 
 
 export type StageHistoryEntry = {
   status: string;
-  kind?: 'service_added' | 'service_value_updated' | 'prepayment' | 'additional_charge' | 'additional_charge_reversed' | string;
+  kind?:
+    | 'service_added'
+    | 'service_swapped'
+    | 'service_stages_synced'
+    | 'service_value_updated'
+    | 'pet_profile_synced'
+    | 'tutor_address_synced'
+    | 'prepayment'
+    | 'additional_charge'
+    | 'additional_charge_reversed'
+    | string;
   appointmentServiceId?: string;
   commissionRecipientName?: string | null;
   commissionAmount?: number;
@@ -814,7 +826,10 @@ export function extractStageOperatorsSummary(
       entry.skipped ||
       entry.kind === 'service_added' ||
       entry.kind === 'service_swapped' ||
+      entry.kind === 'service_stages_synced' ||
       entry.kind === 'service_value_updated' ||
+      entry.kind === 'pet_profile_synced' ||
+      entry.kind === 'tutor_address_synced' ||
       entry.kind === 'taxi_added' ||
       entry.kind === 'prepayment' ||
       entry.kind === 'additional_charge' ||
@@ -849,6 +864,15 @@ export function getHistoryEntryBadge(entry: StageHistoryEntry): { label: string;
   }
   if (entry.kind === 'service_swapped') {
     return { label: 'Troca de Serviço', cls: 'bg-indigo-50 border-indigo-200 text-indigo-800' };
+  }
+  if (entry.kind === 'service_stages_synced') {
+    return { label: 'Etapas atualizadas', cls: 'bg-teal-50 border-teal-200 text-teal-800' };
+  }
+  if (entry.kind === 'pet_profile_synced') {
+    return { label: 'Cadastro do Pet', cls: 'bg-teal-50 border-teal-200 text-teal-800' };
+  }
+  if (entry.kind === 'tutor_address_synced') {
+    return { label: 'Endereço Táxi Dog', cls: 'bg-sky-50 border-sky-200 text-sky-800' };
   }
   if (entry.kind === 'service_added') {
     return { label: 'Adicionado', cls: 'bg-sky-50 border-sky-200 text-sky-800' };

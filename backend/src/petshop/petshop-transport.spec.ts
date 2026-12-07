@@ -1,4 +1,27 @@
-import { normalizeTransport, parseAppointmentTransport, serializeAppointmentTransport, taxiNotificationText } from './petshop-transport';
+import { normalizeTransport, parseAppointmentTransport, patchTransportPayloadJson, serializeAppointmentTransport, taxiNotificationText } from './petshop-transport';
+
+describe('patchTransportPayloadJson com endereço anterior do tutor', () => {
+  const raw = (address: string, reference: string | null = null) =>
+    JSON.stringify({ transport: { enabled: true, mode: 'round_trip', address, reference }, receipt: { id: 'r1' } });
+
+  it('atualiza o táxi que usava o endereço antigo do tutor e preserva chaves irmãs', () => {
+    const next = patchTransportPayloadJson(raw('Rua A, 1 - Centro', 'Portão azul'), 'Rua B, 2 - Jardim', 'Casa verde', true, true, {
+      address: 'Rua A, 1 - Centro',
+      reference: 'Portão azul',
+    });
+    const parsed = JSON.parse(next!);
+    expect(parsed.transport).toEqual(expect.objectContaining({ address: 'Rua B, 2 - Jardim', street: 'Rua B, 2', neighborhood: 'Jardim', reference: 'Casa verde' }));
+    expect(parsed.receipt).toEqual({ id: 'r1' });
+  });
+
+  it('não sobrescreve endereço de busca combinado só para aquele atendimento', () => {
+    const next = patchTransportPayloadJson(raw('Av. do Trabalho, 500', 'Recepção'), 'Rua B, 2 - Jardim', 'Casa verde', true, true, {
+      address: 'Rua A, 1 - Centro',
+      reference: 'Portão azul',
+    });
+    expect(next).toBeNull();
+  });
+});
 import { PetshopService } from './petshop.service';
 import { PetshopPortalService } from './petshop-portal.service';
 import { PetshopPricingService } from './petshop-pricing.service';

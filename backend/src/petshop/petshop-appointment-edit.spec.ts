@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import { PACKAGE_UPGRADE_SERVICE_ID } from './petshop-packages.service';
 import { PetshopService } from './petshop.service';
 import { PetshopPricingService } from './petshop-pricing.service';
@@ -352,5 +352,596 @@ describe('PetshopService — Edição de valor de serviço/diferença (updateApp
     await expect(
       charged.service.updateAppointmentServicePrice('apt-1', 'apt-svc-1', { price: 50 }),
     ).rejects.toThrow(BadRequestException);
+  });
+});
+
+describe('sincronização de etapas do serviço nos agendamentos (syncServiceStagesToScheduledAppointments)', () => {
+  function buildSyncHarness() {
+    const oldStages = ['checked_in', 'bathing', 'finishing', 'ready'];
+    const targetService = {
+      id: 'srv-tosa',
+      name: 'Somente Tosa',
+      category: 'Tosa',
+      customStages: oldStages,
+    };
+    const siblingBathService = {
+      id: 'srv-banho',
+      name: 'Banho',
+      category: 'Banho',
+      customStages: ['checked_in', 'bathing', 'finishing', 'ready'],
+    };
+    const updatedServiceCalls: any[] = [];
+    const updatedAppointments: Array<{ id: string; customStages: any[]; stageHistory: any[] }> = [];
+
+    const appointments = [
+      {
+        id: 'apt-open-single',
+        status: 'scheduled',
+        customStages: ['checked_in', 'bathing', 'finishing', 'ready'],
+        stageHistory: [{ status: 'scheduled', label: 'Agendado', at: '2026-12-05T09:00:00.000Z' }],
+        services: [{ id: 's1', serviceId: 'srv-tosa', comboParentId: null, nameSnapshot: 'Somente Tosa', service: targetService }],
+        commissions: [],
+      },
+      {
+        id: 'apt-open-multi',
+        status: 'checked_in',
+        customStages: ['checked_in', 'bathing', 'finishing', 'ready'],
+        stageHistory: [{ status: 'checked_in', label: 'Check-in', at: '2026-12-05T10:00:00.000Z' }],
+        services: [
+          { id: 's2a', serviceId: 'srv-tosa', comboParentId: null, nameSnapshot: 'Somente Tosa', service: targetService },
+          { id: 's2b', serviceId: 'srv-banho', comboParentId: null, nameSnapshot: 'Banho', service: siblingBathService },
+        ],
+        commissions: [],
+      },
+      {
+        id: 'apt-already-synced',
+        status: 'confirmed',
+        customStages: [
+          { key: 'checked_in', label: 'Check-in' },
+          { key: 'grooming', label: 'Tosa' },
+          { key: 'finishing', label: 'Finalização' },
+          { key: 'ready', label: 'Pronto' },
+        ],
+        stageHistory: [],
+        services: [{ id: 's3', serviceId: 'srv-tosa', comboParentId: null, nameSnapshot: 'Somente Tosa', service: targetService }],
+        commissions: [],
+      },
+      {
+        id: 'apt-bathing',
+        status: 'bathing',
+        customStages: ['checked_in', 'bathing', 'finishing', 'ready'],
+        stageHistory: [],
+        services: [{ id: 's4', serviceId: 'srv-tosa', comboParentId: null, nameSnapshot: 'Somente Tosa', service: targetService }],
+        commissions: [],
+      },
+      {
+        id: 'apt-checked-in-with-commission',
+        status: 'checked_in',
+        customStages: ['checked_in', 'bathing', 'finishing', 'ready'],
+        stageHistory: [],
+        services: [{ id: 's5', serviceId: 'srv-tosa', comboParentId: null, nameSnapshot: 'Somente Tosa', service: targetService }],
+        commissions: [{ id: 'c-1', stageKey: 'bathing' }],
+      },
+    ];
+
+    const tx: any = {
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      petService: {
+        findUnique: jest.fn().mockResolvedValue(targetService),
+        update: jest.fn().mockImplementation(async ({ data }: any) => {
+          updatedServiceCalls.push(data);
+          return { ...targetService, ...data };
+        }),
+      },
+      petAppointment: {
+        findMany: jest.fn().mockResolvedValue(appointments),
+        update: jest.fn().mockImplementation(async ({ where, data }: any) => {
+          updatedAppointments.push({ id: where.id, customStages: data.customStages, stageHistory: data.stageHistory });
+          return { id: where.id, ...data };
+        }),
+      },
+    };
+
+    const prisma: any = {
+      operator: { findUnique: jest.fn().mockResolvedValue(null) },
+      $transaction: jest.fn((cb: any) => cb(tx)),
+    };
+
+    const service = new PetshopService(
+      { getTenantClient: jest.fn().mockResolvedValue(prisma) } as any,
+      { get: jest.fn().mockReturnValue({ tenantId: 't-1', userId: 'u-1' }) } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      new PetshopPricingService(),
+      { sessionOperator: jest.fn() } as any,
+      {} as any,
+    );
+
+    return { service, updatedServiceCalls, updatedAppointments };
+  }
+
+  it('salva etapas no serviço, sincroniza abertos mantendo etapas de serviços irmãos e preserva em andamento/comissionados', async () => {
+    const h = buildSyncHarness();
+
+    const result: any = await h.service.syncServiceStagesToScheduledAppointments(
+      'srv-tosa',
+      {
+        customStages: [
+          { key: 'checked_in', label: 'Check-in' },
+          { key: 'grooming', label: 'Tosa' },
+          { key: 'finishing', label: 'Finalização' },
+          { key: 'ready', label: 'Pronto' },
+        ],
+      },
+      { user: { role: 'admin', name: 'Juliana' } },
+    );
+
+    expect(h.updatedServiceCalls).toHaveLength(1);
+    expect(result).toEqual(
+      expect.objectContaining({
+        serviceId: 'srv-tosa',
+        updatedCount: 2,
+        alreadySyncedCount: 1,
+        skippedActiveOrCompletedCount: 2,
+      }),
+    );
+
+    const singleUpdate = h.updatedAppointments.find(u => u.id === 'apt-open-single');
+    expect(singleUpdate?.customStages.map((s: any) => s.key || s)).toEqual([
+      'checked_in',
+      'grooming',
+      'finishing',
+      'ready',
+    ]);
+    expect(singleUpdate?.stageHistory).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'service_stages_synced',
+          userName: 'Juliana',
+        }),
+      ]),
+    );
+
+    // Agendamento multi-serviço não perde a etapa 'bathing' do serviço irmão
+    const multiUpdate = h.updatedAppointments.find(u => u.id === 'apt-open-multi');
+    expect(multiUpdate?.customStages.map((s: any) => s.key || s)).toEqual([
+      'checked_in',
+      'bathing',
+      'grooming',
+      'finishing',
+      'ready',
+    ]);
+
+    expect(h.updatedAppointments.some(u => u.id === 'apt-bathing')).toBe(false);
+    expect(h.updatedAppointments.some(u => u.id === 'apt-checked-in-with-commission')).toBe(false);
+  });
+});
+
+describe('troca de serviço em atendimento avulso (swapAppointmentService)', () => {
+  function buildSwapHarness(opts?: {
+    aptStatus?: string;
+    oldSvc?: Partial<any>;
+    settledCommission?: any;
+    paidComanda?: any;
+    openComanda?: any;
+    conflictApt?: any;
+    newService?: any;
+    extraHistory?: any[];
+    addonRule?: any;
+  }) {
+    const startsAt = new Date('2026-12-05T14:00:00.000Z');
+    const endsAt = new Date('2026-12-05T15:00:00.000Z');
+    const oldBathService = {
+      id: 'srv-banho',
+      name: 'Banho',
+      category: 'Banho',
+      customStages: ['checked_in', 'bathing', 'finishing', 'ready'],
+    };
+    const oldSvc = {
+      id: 'apt-svc-1',
+      appointmentId: 'apt-1',
+      serviceId: 'srv-banho',
+      nameSnapshot: 'Banho (Porte Pequeno)',
+      priceSnapshot: 60,
+      durationMinutes: 60,
+      coverageStatus: 'none',
+      coveredAmount: 0,
+      customerPackageId: null,
+      chargedSaleId: null,
+      comboParentId: null,
+      isCombo: false,
+      service: oldBathService,
+      ...opts?.oldSvc,
+    };
+
+    const newService = opts?.newService ?? {
+      id: 'srv-combo',
+      name: 'Banho + Tosa Máquina',
+      serviceType: 'COMBO',
+      category: 'Combo',
+      price: 110,
+      durationMinutes: 90,
+      active: true,
+      comboPricingType: 'FIXED_PRICE',
+      customStages: ['checked_in', 'grooming', 'finishing', 'ready'],
+      pricingRules: [],
+      comboItems: [
+        {
+          id: 'ci-1',
+          quantity: 1,
+          componentService: {
+            id: 'srv-banho',
+            name: 'Banho',
+            category: 'Banho',
+            price: 60,
+            durationMinutes: 45,
+            pricingRules: [],
+          },
+        },
+        {
+          id: 'ci-2',
+          quantity: 1,
+          componentService: {
+            id: 'srv-tosa',
+            name: 'Tosa Máquina',
+            category: 'Tosa',
+            price: 60,
+            durationMinutes: 45,
+            pricingRules: [],
+          },
+        },
+      ],
+    };
+
+    const appointment: any = {
+      id: 'apt-1',
+      petId: 'pet-1',
+      customerId: 'cust-1',
+      professionalId: 'op-1',
+      status: opts?.aptStatus || 'bathing',
+      startsAt,
+      endsAt,
+      checkInNotes: null,
+      customStages: ['checked_in', 'bathing', 'finishing', 'ready'],
+      stageHistory: [
+        { status: 'scheduled', label: 'Agendado', at: '2026-12-05T08:00:00.000Z' },
+        {
+          status: 'bathing',
+          label: 'Banho',
+          at: '2026-12-05T14:10:00.000Z',
+          operatorId: 'op-1',
+          operatorName: 'Sara',
+        },
+        ...(opts?.extraHistory || []),
+      ],
+      pet: { id: 'pet-1', name: 'Lilica', species: 'dog', size: 'small', coatType: 'short' },
+      customer: { id: 'cust-1', name: 'Tutor' },
+      professional: { id: 'op-1', name: 'Sara' },
+      services: [oldSvc],
+    };
+
+    const createdAppointmentServices: any[] = [];
+    let nextChildSeq = 1;
+    let savedAppointmentPayload: any = null;
+    const ensureComandaForAppointment = jest.fn().mockResolvedValue({ id: 'cmd-open-1' });
+    const recordExecution = jest.fn().mockResolvedValue(undefined);
+
+    const tx: any = {
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      petCommissionRule: {
+        findFirst: jest.fn().mockResolvedValue(opts?.addonRule ?? null),
+      },
+      petAppointment: {
+        findUnique: jest.fn().mockImplementation(async ({ include }: any) => {
+          if (include?.pet && createdAppointmentServices.length > 0) {
+            return {
+              ...appointment,
+              ...(savedAppointmentPayload || {}),
+              services: createdAppointmentServices,
+            };
+          }
+          return appointment;
+        }),
+        findFirst: jest.fn().mockResolvedValue(opts?.conflictApt ?? null),
+        update: jest.fn().mockImplementation(async ({ data }: any) => {
+          savedAppointmentPayload = data;
+          return {
+            ...appointment,
+            ...data,
+            services: createdAppointmentServices,
+          };
+        }),
+      },
+      petCommission: {
+        findFirst: jest.fn().mockResolvedValue(opts?.settledCommission ?? null),
+        deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      petAppointmentService: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+        delete: jest.fn().mockResolvedValue(oldSvc),
+        create: jest.fn().mockImplementation(async ({ data }: any) => {
+          const row = {
+            id: data.comboParentId ? `child-${nextChildSeq++}` : 'new-apt-svc',
+            ...data,
+            service:
+              data.serviceId === newService.id
+                ? newService
+                : { id: data.serviceId, name: data.nameSnapshot, category: 'Banho' },
+          };
+          createdAppointmentServices.push(row);
+          return row;
+        }),
+      },
+      comanda: {
+        findFirst: jest.fn().mockImplementation(async ({ where }: any) => {
+          if (where?.status === 'closed') return opts?.paidComanda ?? null;
+          return opts?.openComanda ?? null;
+        }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+      tenantSettings: {
+        findUnique: jest.fn().mockResolvedValue(null),
+      },
+    };
+
+    const prisma: any = {
+      operator: { findUnique: jest.fn().mockResolvedValue(null) },
+      petService: { findUnique: jest.fn().mockResolvedValue(newService) },
+      comanda: { findMany: jest.fn().mockResolvedValue([]) },
+      $transaction: jest.fn((cb: any) => cb(tx)),
+    };
+
+    const service = new PetshopService(
+      { getTenantClient: jest.fn().mockResolvedValue(prisma) } as any,
+      { get: jest.fn().mockReturnValue({ tenantId: 't-1', userId: 'u-1' }) } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      new PetshopPricingService(),
+      { sessionOperator: jest.fn(), recordExecution } as any,
+      {} as any,
+    );
+    (service as any).ensureComandaForAppointment = ensureComandaForAppointment;
+    (service as any).attachPaymentStatus = jest.fn().mockImplementation(async (_p: any, rows: any[]) => rows);
+
+    return {
+      service,
+      tx,
+      createdAppointmentServices,
+      ensureComandaForAppointment,
+      recordExecution,
+      getSavedPayload: () => savedAppointmentPayload,
+    };
+  }
+
+  it('troca serviço avulso para combo mantendo etapa ativa, criando componentes, atualizando horário, comissão e comanda', async () => {
+    const h = buildSwapHarness({
+      aptStatus: 'bathing',
+      openComanda: { id: 'cmd-open-1' },
+    });
+
+    const result: any = await h.service.swapAppointmentService(
+      'apt-1',
+      'apt-svc-1',
+      { newServiceId: 'srv-combo', reason: 'Tutor pediu tosa na máquina' },
+      { user: { role: 'admin', name: 'Juliana' } },
+    );
+
+    expect(h.tx.petCommission.deleteMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          appointmentServiceId: { in: ['apt-svc-1'] },
+          state: { in: ['PENDING', 'AWAITING_PAYMENT'] },
+        }),
+      }),
+    );
+
+    // Parent do combo + 2 componentes criados
+    expect(h.createdAppointmentServices).toHaveLength(3);
+    expect(h.createdAppointmentServices[0]).toEqual(
+      expect.objectContaining({
+        serviceId: 'srv-combo',
+        isCombo: true,
+      }),
+    );
+    expect(Number(h.createdAppointmentServices[0].priceSnapshot)).toBe(110);
+    expect(h.createdAppointmentServices[1].comboParentId).toBe('new-apt-svc');
+    expect(h.createdAppointmentServices[2].comboParentId).toBe('new-apt-svc');
+
+    const saved = h.getSavedPayload();
+    expect(saved.endsAt.toISOString()).toBe('2026-12-05T15:30:00.000Z');
+    // Preserva etapa 'bathing' por ser o status atual do atendimento em curso
+    expect(saved.customStages.map((s: any) => s.key || s)).toContain('bathing');
+    expect(saved.customStages.map((s: any) => s.key || s)).toContain('grooming');
+    expect(saved.stageHistory).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'service_swapped',
+          appointmentServiceId: 'new-apt-svc',
+          serviceId: 'srv-combo',
+        }),
+      ]),
+    );
+
+    expect(h.recordExecution).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      'bathing',
+      'op-1',
+      expect.any(Date),
+    );
+    expect(h.ensureComandaForAppointment).toHaveBeenCalledWith(
+      expect.anything(),
+      'apt-1',
+      false,
+      false,
+    );
+    expect(result.appointment.id).toBe('apt-1');
+  });
+
+  it('ao trocar um adicional com bônus, aponta a entrada service_added para a regra do serviço novo (senão o caixa recusa a cobrança)', async () => {
+    const addedEntry = {
+      kind: 'service_added',
+      appointmentServiceId: 'apt-svc-1',
+      serviceId: 'srv-banho',
+      operatorId: 'op-vendedor',
+      commissionRuleId: 'rule-addon-banho',
+      at: '2026-12-05T14:05:00.000Z',
+    };
+    const withRule = buildSwapHarness({ extraHistory: [addedEntry], addonRule: { id: 'rule-addon-combo' } });
+    await withRule.service.swapAppointmentService('apt-1', 'apt-svc-1', { newServiceId: 'srv-combo' }, { user: { role: 'admin' } });
+    expect(withRule.tx.petCommissionRule.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { stageKey: 'service_added', serviceId: 'srv-combo', active: true, kind: 'FIXED' },
+      }),
+    );
+    const patched = withRule.getSavedPayload().stageHistory.find((e: any) => e.kind === 'service_added');
+    expect(patched).toEqual(
+      expect.objectContaining({ appointmentServiceId: 'new-apt-svc', serviceId: 'srv-combo', commissionRuleId: 'rule-addon-combo' }),
+    );
+
+    const withoutRule = buildSwapHarness({ extraHistory: [addedEntry], addonRule: null });
+    await withoutRule.service.swapAppointmentService('apt-1', 'apt-svc-1', { newServiceId: 'srv-combo' }, { user: { role: 'admin' } });
+    const patchedNoRule = withoutRule.getSavedPayload().stageHistory.find((e: any) => e.kind === 'service_added');
+    expect(patchedNoRule.commissionRuleId).toBeNull();
+  });
+
+  it('ao trocar serviço avulso após check-in (checked_in), ajusta as próximas etapas e preserva status checked_in', async () => {
+    const h = buildSwapHarness({
+      aptStatus: 'checked_in',
+      newService: {
+        id: 'srv-somente-tosa',
+        name: 'Somente Tosa',
+        serviceType: 'INDIVIDUAL',
+        category: 'Tosa',
+        price: 85,
+        durationMinutes: 60,
+        active: true,
+        customStages: ['checked_in', 'grooming', 'finishing', 'ready'],
+        pricingRules: [],
+        comboItems: [],
+      },
+    });
+
+    const result: any = await h.service.swapAppointmentService(
+      'apt-1',
+      'apt-svc-1',
+      { newServiceId: 'srv-somente-tosa', reason: 'Tutor mudou no check-in' },
+      { user: { role: 'admin', name: 'Juliana' } },
+    );
+
+    const saved = h.getSavedPayload();
+    expect(saved.status).toBeUndefined(); // mantém checked_in sem regredir
+    expect(saved.customStages.map((s: any) => s.key || s)).toEqual([
+      'checked_in',
+      'grooming',
+      'finishing',
+      'ready',
+    ]);
+    expect(result.appointment.status).toBe('checked_in');
+  });
+
+  it('bloqueia troca quando há comissão aprovada/paga, pagamento registrado ou item protegido por pacote', async () => {
+    const withPaidCommission = buildSwapHarness({
+      settledCommission: { id: 'comm-paid', state: 'PAID' },
+    });
+    await expect(
+      withPaidCommission.service.swapAppointmentService('apt-1', 'apt-svc-1', { newServiceId: 'srv-combo' }),
+    ).rejects.toThrow(ConflictException);
+
+    const withPaidComanda = buildSwapHarness({
+      paidComanda: { id: 'cmd-paid', sale: { id: 'sale-1', createdAt: new Date('2026-12-05T16:00:00.000Z') } },
+    });
+    await expect(
+      withPaidComanda.service.swapAppointmentService('apt-1', 'apt-svc-1', { newServiceId: 'srv-combo' }),
+    ).rejects.toThrow(BadRequestException);
+
+    const coveredByPackage = buildSwapHarness({
+      oldSvc: { coverageStatus: 'reserved', customerPackageId: 'pkg-1' },
+    });
+    await expect(
+      coveredByPackage.service.swapAppointmentService('apt-1', 'apt-svc-1', { newServiceId: 'srv-combo' }),
+    ).rejects.toThrow(BadRequestException);
+
+    const deliveredApt = buildSwapHarness({ aptStatus: 'delivered' });
+    await expect(
+      deliveredApt.service.swapAppointmentService('apt-1', 'apt-svc-1', { newServiceId: 'srv-combo' }),
+    ).rejects.toThrow(BadRequestException);
+  });
+});
+
+describe('preservação de comissões específicas ao salvar etapas da loja (updateTenantStages)', () => {
+  it('não cria regras Sem comissão (NONE) duplicadas nem sobrescreve regras específicas de serviço/porte ao salvar etapas', async () => {
+    const createdRules: any[] = [];
+    const updatedRules: any[] = [];
+    const tx: any = {
+      tenantSettings: {
+        upsert: jest.fn().mockResolvedValue({}),
+      },
+      petCommissionRule: {
+        findFirst: jest.fn().mockImplementation(async ({ where }: any) => {
+          if (where?.scopeKey) {
+            return null; // sem regra global *:* pré-existente
+          }
+          if (where?.stageKey === 'bathing' && where?.active) {
+            return { id: 'rule-specific-bath-p' }; // já existe regra específica de serviço+porte
+          }
+          return null;
+        }),
+        create: jest.fn().mockImplementation(async ({ data }: any) => {
+          createdRules.push(data);
+          return data;
+        }),
+        update: jest.fn().mockImplementation(async arg => {
+          updatedRules.push(arg);
+          return arg;
+        }),
+      },
+    };
+    const prisma: any = {
+      $transaction: jest.fn((cb: any) => cb(tx)),
+    };
+    const service = new PetshopService(
+      { getTenantClient: jest.fn().mockResolvedValue(prisma) } as any,
+      { get: jest.fn().mockReturnValue({ tenantId: 't-1', userId: 'u-1' }) } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      new PetshopPricingService(),
+      { sessionOperator: jest.fn() } as any,
+      {} as any,
+    );
+
+    const stages = [
+      { key: 'checked_in', label: 'Check-in', isSystem: true, trackProfessional: false },
+      { key: 'bathing', label: 'Lavatório & Banho', trackProfessional: true },
+      { key: 'grooming', label: 'Tosa', trackProfessional: true },
+      { key: 'finishing', label: 'Finalização', trackProfessional: true },
+      { key: 'ready', label: 'Pronto', isSystem: true, trackProfessional: false },
+    ];
+
+    // Envia apenas fallback explícito alterado (grooming = FIXED 3.00) + bathing sem alteração (omitido ou NONE enquanto já tem específica)
+    await service.updateTenantStages(
+      {
+        stages,
+        commissionRules: [
+          { stageKey: 'bathing', kind: 'NONE', value: '0' },
+          { stageKey: 'grooming', kind: 'FIXED', value: '3.00' },
+        ],
+      },
+      { user: { id: 'admin-1', role: 'admin' } },
+    );
+
+    expect(updatedRules).toHaveLength(0);
+    // Apenas grooming recebe a nova regra global padrão; bathing não cria NONE falso porque já possui regra específica; finishing omitido não é tocado
+    expect(createdRules).toHaveLength(1);
+    expect(createdRules[0]).toEqual(
+      expect.objectContaining({
+        scopeKey: 'grooming:*:*',
+        stageKey: 'grooming',
+        kind: 'FIXED',
+      }),
+    );
   });
 });

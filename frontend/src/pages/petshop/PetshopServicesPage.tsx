@@ -1331,6 +1331,7 @@ export default function PetshopServicesPage() {
             setEditingId(null);
           }}
           serviceId={editingId}
+          onStagesSynced={() => void load(false)}
           existingServices={items}
           onSaved={() => {
             setModalOpen(false);

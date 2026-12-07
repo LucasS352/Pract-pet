@@ -21,6 +21,7 @@ import { SalesService } from '../sales/sales.service';
 import {
   buildPastSessionStageHistory,
   enrichAppointmentHistory,
+  preserveActiveIntermediateStage,
   resolveChosenServicesStages,
   resolvePrimaryStageOperatorId,
 } from './appointment-history.helper';
@@ -3120,7 +3121,7 @@ export class PetshopPackagesService {
         throw new BadRequestException('Somente pacotes ativos permitem trocar serviços.');
       }
       if (!appointment) throw new NotFoundException('Agendamento não encontrado.');
-      if (!['requested', 'scheduled', 'checked_in', 'bathing', 'grooming', 'finishing'].includes(appointment.status)) {
+      if (!['requested', 'scheduled', 'confirmed', 'checked_in', 'bathing', 'grooming', 'finishing'].includes(appointment.status)) {
         throw new BadRequestException(
           'Não é possível trocar o serviço após o atendimento ficar pronto ou concluído. Reabra ou estorne a sessão primeiro.',
         );
@@ -3446,7 +3447,11 @@ export class PetshopPackagesService {
       const remainingServicesForStages = (appointment.services || [])
         .filter((s: any) => !oldServiceRowIds.includes(s.id) && !unpaidUpgradeFeeIds.includes(s.id) && !s.comboParentId && s.serviceId !== PACKAGE_UPGRADE_SERVICE_ID)
         .map((s: any) => s.service || { name: s.nameSnapshot });
-      const resolvedStages = resolveChosenServicesStages([newService, ...remainingServicesForStages], this.pricing);
+      const resolvedStages = preserveActiveIntermediateStage(
+        resolveChosenServicesStages([newService, ...remainingServicesForStages], this.pricing),
+        appointment.status,
+        this.pricing,
+      );
 
       const remainingDuration = (appointment.services || [])
         .filter((s: any) => !oldServiceRowIds.includes(s.id) && !unpaidUpgradeFeeIds.includes(s.id) && !s.comboParentId)
@@ -3512,6 +3517,9 @@ export class PetshopPackagesService {
           'service_added',
           'service_swapped',
           'service_value_updated',
+          'service_stages_synced',
+          'pet_profile_synced',
+          'tutor_address_synced',
           'taxi_added',
           'prepayment',
           'additional_charge',

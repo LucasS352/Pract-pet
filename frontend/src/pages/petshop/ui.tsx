@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { ChevronLeft, Coins, PawPrint, Search, Users, X, type LucideIcon } from 'lucide-react';
+import { ChevronLeft, Coins, PawPrint, Search, Table2, UserCheck, Users, X, type LucideIcon } from 'lucide-react';
 import { NavLink } from 'react-router-dom';
 import { getFullUrl } from '@/lib/getFullUrl';
 
@@ -314,6 +314,14 @@ export function TeamTabs() {
       <NavLink to="/petshop/equipe/comissoes" end className={tabClass}>
         <Coins size={16} />
         <span>Comissões & Fechamento</span>
+      </NavLink>
+      <NavLink to="/petshop/equipe/comissoes/tabela" end className={tabClass}>
+        <Table2 size={16} />
+        <span>Tabela de Comissões</span>
+      </NavLink>
+      <NavLink to="/petshop/equipe/comissoes/funcionarios" end className={tabClass}>
+        <UserCheck size={16} />
+        <span>Por Funcionário</span>
       </NavLink>
     </nav>
   );

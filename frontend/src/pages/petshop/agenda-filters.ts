@@ -211,11 +211,16 @@ function matchesBaseCriteria(item: Appointment, criteria: AgendaFilterCriteria):
     if (!hasSvc) return false;
   }
 
-  if (criteria.hideCompleted && (item.status === 'delivered' || item.status === 'cancelled')) {
+  const selectedStatus = criteria.selectedStatus || 'all';
+  // Cancelados saem da tela principal por padrão e ficam disponíveis apenas no filtro "Cancelado".
+  if (item.status === 'cancelled' && selectedStatus !== 'cancelled') {
     return false;
   }
 
-  const selectedStatus = criteria.selectedStatus || 'all';
+  if (criteria.hideCompleted && item.status === 'delivered' && selectedStatus !== 'delivered') {
+    return false;
+  }
+
   if (selectedStatus !== 'all') {
     if (selectedStatus === 'in_progress') {
       if (!['checked_in', 'bathing', 'grooming', 'finishing'].includes(item.status)) {
@@ -357,7 +362,11 @@ export function summarizeAgendaFilters(
     ) / 100;
 
   let hiddenDeliveredPendingCount = 0;
-  if (criteria.hideCompleted) {
+  if (
+    criteria.hideCompleted &&
+    criteria.selectedStatus !== 'delivered' &&
+    criteria.selectedStatus !== 'cancelled'
+  ) {
     const withoutHideCompleted = { ...criteria, hideCompleted: false };
     hiddenDeliveredPendingCount = items.filter(
       item =>

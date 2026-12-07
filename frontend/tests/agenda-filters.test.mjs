@@ -156,6 +156,24 @@ const sampleDataset = [
   }),
 ];
 
+test('oculta cancelados por padrão e exibe apenas quando o filtro Cancelado está ativo', () => {
+  const defaultView = filterAgendaAppointments(sampleDataset, {});
+  assert.equal(
+    defaultView.some(a => a.status === 'cancelled'),
+    false,
+  );
+  assert.equal(summarizeAgendaFilters(sampleDataset, {}).allCount, 5);
+
+  const cancelledOnly = filterAgendaAppointments(sampleDataset, {
+    selectedStatus: 'cancelled',
+    hideCompleted: true,
+  });
+  assert.deepEqual(
+    cancelledOnly.map(a => a.id),
+    ['cancelado'],
+  );
+});
+
 test('separa corretamente Somente Pacotes vs Somente Avulsos', () => {
   const packagesOnly = filterAgendaAppointments(sampleDataset, { selectedType: 'package' });
   assert.deepEqual(
@@ -166,7 +184,7 @@ test('separa corretamente Somente Pacotes vs Somente Avulsos', () => {
   const standaloneOnly = filterAgendaAppointments(sampleDataset, { selectedType: 'standalone' });
   assert.deepEqual(
     standaloneOnly.map(a => a.id),
-    ['avulso-pendente', 'avulso-pago', 'cancelado'],
+    ['avulso-pendente', 'avulso-pago'],
   );
 });
 

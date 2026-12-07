@@ -222,14 +222,19 @@ export default function PetshopCommissionsPage() {
       : String(Number(String(rule.value || '0').replace(',', '.')) || 0);
     setBusy(true);
     try {
-      await api.post('/petshop/commissions/rules', {
+      const res = await api.post<{ recalculatedPendingCount?: number }>('/petshop/commissions/rules', {
         ...rule,
         value: normalizedVal,
         serviceId: rule.serviceId || null,
         operatorId: rule.stageKey === 'service_added' ? null : (rule.operatorId || null),
         size: rule.stageKey === 'service_added' ? 'all' : (rule.size || 'all'),
       });
-      toast.success('Regra de comissão salva.');
+      const recalcCount = Number(res.data?.recalculatedPendingCount || 0);
+      toast.success(
+        recalcCount > 0
+          ? `Regra salva e ${recalcCount} lançamento(s) pendente(s) atualizado(s).`
+          : 'Regra de comissão salva.',
+      );
       await load();
       resetRuleForm();
     } catch (error: any) {
@@ -259,8 +264,13 @@ export default function PetshopCommissionsPage() {
     if (!window.confirm(`Remover regra ativa de "${resolveStageLabel(r.stageKey, stages)}"?`)) return;
     setBusy(true);
     try {
-      await api.delete(`/petshop/commissions/rules/${r.id}`);
-      toast.success('Regra removida.');
+      const res = await api.delete<{ recalculatedPendingCount?: number }>(`/petshop/commissions/rules/${r.id}`);
+      const recalcCount = Number(res.data?.recalculatedPendingCount || 0);
+      toast.success(
+        recalcCount > 0
+          ? `Regra removida e ${recalcCount} lançamento(s) pendente(s) atualizado(s).`
+          : 'Regra removida.',
+      );
       await load();
     } catch (error: any) {
       toast.error(error.response?.data?.message || 'Não foi possível remover a regra.');
@@ -398,6 +408,8 @@ export default function PetshopCommissionsPage() {
             Regras por etapa, porte e profissional
           </p>
         </div>
+
+        <TeamTabs />
 
         {/* Barra de resumo compacta (2 colunas) */}
         <div className="grid grid-cols-2 divide-x divide-zinc-200/70 rounded-2xl border border-zinc-200/80 bg-white shadow-2xs">

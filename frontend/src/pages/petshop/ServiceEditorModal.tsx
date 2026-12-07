@@ -40,6 +40,7 @@ interface ServiceEditorModalProps {
   serviceId: string | null;
   existingServices: PetService[];
   onSaved: () => void;
+  onStagesSynced?: () => void;
 }
 
 const CATEGORY_OPTIONS = [
@@ -143,6 +144,7 @@ export function ServiceEditorModal({
   serviceId,
   existingServices,
   onSaved,
+  onStagesSynced,
 }: ServiceEditorModalProps) {
   if (!isOpen) return null;
 
@@ -207,6 +209,10 @@ export function ServiceEditorModal({
   const [stageCustomLabels, setStageCustomLabels] = useState<Record<string, string>>({});
   const [stagePresetId, setStagePresetId] = useState<string>('banho_apenas');
   const [customStagesModified, setCustomStagesModified] = useState(false);
+  const [scheduledOpenCount, setScheduledOpenCount] = useState(0);
+  const [protectedApptCount, setProtectedApptCount] = useState(0);
+  const [syncConfirmOpen, setSyncConfirmOpen] = useState(false);
+  const [syncingStages, setSyncingStages] = useState(false);
 
   // Edição inline de rótulo da etapa
   const [editingStageKey, setEditingStageKey] = useState<string | null>(null);
@@ -268,6 +274,9 @@ export function ServiceEditorModal({
           setCommissionOnAdd(Boolean(s.commissionOnAdd));
           setCommissionAmount(s.commissionAmount ? String(s.commissionAmount).replace('.', ',') : '');
           setHasLegacyCommission(Boolean(s.legacyCommissionPercent));
+          setScheduledOpenCount(Number(s.scheduledOpenAppointmentsCount || 0));
+          setProtectedApptCount(Number(s.protectedAppointmentsCount || 0));
+          setSyncConfirmOpen(false);
 
           if (s.customStages && Array.isArray(s.customStages) && s.customStages.length > 0) {
             const loadedKeys: string[] = [];
@@ -438,6 +447,10 @@ export function ServiceEditorModal({
       setSelectedStages(['checked_in', 'bathing', 'finishing', 'ready']);
       setStagePresetId('banho_apenas');
       setCustomStagesModified(false);
+      setScheduledOpenCount(0);
+      setProtectedApptCount(0);
+      setSyncConfirmOpen(false);
+      setSyncingStages(false);
       setActiveTab('pricing');
     }
   }, [isOpen, serviceId]);
@@ -777,6 +790,72 @@ export function ServiceEditorModal({
   };
 
   // Submissão do Formulário
+  const buildFormattedCustomStages = () =>
+    selectedStages.map(k => {
+      const label = stageCustomLabels[k] || storeStages.find(s => s.key === k)?.label || getStageLabel(k);
+      const stObj = storeStages.find(s => s.key === k);
+      return {
+        key: k,
+        label,
+        description: stObj?.description,
+        isCustom: stObj?.isCustom || k.startsWith('custom_'),
+      };
+    });
+
+  const handleSyncScheduledStages = async () => {
+    if (!serviceId || syncingStages) return;
+    if (selectedStages.length < 3) {
+      toast.error('Selecione pelo menos Check-in, uma etapa intermediária e Pronto.');
+      return;
+    }
+
+    setSyncingStages(true);
+    try {
+      const res = await api.post<{
+        serviceId: string;
+        serviceName: string;
+        updatedCount: number;
+        alreadySyncedCount: number;
+        skippedActiveOrCompletedCount: number;
+      }>(`/petshop/services/${serviceId}/sync-stages`, {
+        customStages: buildFormattedCustomStages(),
+      });
+      const {
+        updatedCount = 0,
+        alreadySyncedCount = 0,
+        skippedActiveOrCompletedCount = 0,
+      } = res.data || {};
+      setCustomStagesModified(false);
+      setSyncConfirmOpen(false);
+      onStagesSynced?.();
+
+      if (updatedCount > 0) {
+        const preservedNote =
+          skippedActiveOrCompletedCount > 0
+            ? ` (${skippedActiveOrCompletedCount} em andamento/concluído(s) preservado(s))`
+            : '';
+        toast.success(
+          `${updatedCount} agendamento(s) aberto(s) atualizado(s) com as novas etapas!${preservedNote}`,
+        );
+      } else if (alreadySyncedCount > 0) {
+        toast.info(
+          `Todos os ${alreadySyncedCount} agendamento(s) aberto(s) elegível(is) já estavam atualizados.`,
+        );
+      } else if (skippedActiveOrCompletedCount > 0) {
+        toast.info(
+          `Etapas salvas no serviço. Nenhum agendamento elegível em aberto (${skippedActiveOrCompletedCount} em andamento/concluído(s) preservado(s)).`,
+        );
+      } else {
+        toast.success('Etapas salvas! Não havia agendamentos em aberto aguardando atualização.');
+      }
+    } catch (err: unknown) {
+      const msg = (err as { response?: { data?: { message?: string } } })?.response?.data?.message;
+      toast.error(msg || 'Erro ao atualizar etapas nos agendamentos.');
+    } finally {
+      setSyncingStages(false);
+    }
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!name.trim()) {
@@ -832,16 +911,7 @@ export function ServiceEditorModal({
         commissionAmount: serviceType === 'INDIVIDUAL' && commissionOnAdd ? parseCurrencyInput(commissionAmount) : 0,
         durationMinutes: finalDuration,
         price: finalPrice,
-        customStages: selectedStages.map(k => {
-          const label = stageCustomLabels[k] || storeStages.find(s => s.key === k)?.label || getStageLabel(k);
-          const stObj = storeStages.find(s => s.key === k);
-          return {
-            key: k,
-            label,
-            description: stObj?.description,
-            isCustom: stObj?.isCustom || k.startsWith('custom_'),
-          };
-        }),
+        customStages: buildFormattedCustomStages(),
       };
 
       if (serviceType === 'COMBO') {
@@ -1401,7 +1471,66 @@ export function ServiceEditorModal({
                       );
                     })}
                   </div>
+
+                  {serviceId && (
+                    <button
+                      type="button"
+                      onClick={() => setSyncConfirmOpen(prev => !prev)}
+                      disabled={syncingStages}
+                      title="Sincronizar as etapas atuais nos agendamentos que ainda não começaram"
+                      className="shrink-0 self-start sm:self-center inline-flex items-center gap-1.5 rounded-lg border border-teal-300 bg-teal-50 px-2.5 py-1.5 text-[11px] font-bold text-teal-800 hover:bg-teal-100 disabled:opacity-50 transition"
+                    >
+                      <RefreshCw size={12} className={syncingStages ? 'animate-spin' : ''} />
+                      Atualizar agendados
+                      {scheduledOpenCount > 0 && (
+                        <span className="rounded-full bg-teal-700 px-1.5 py-0.5 text-[10px] font-bold text-white leading-none">
+                          {scheduledOpenCount}
+                        </span>
+                      )}
+                    </button>
+                  )}
                 </div>
+
+                {serviceId && syncConfirmOpen && (
+                  <div className="rounded-xl border border-teal-200 bg-teal-50/90 p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+                    <div className="space-y-0.5 text-xs text-teal-950">
+                      <p className="font-bold">
+                        Sincronizar etapas com agendamentos em aberto?
+                      </p>
+                      <p className="text-[11px] text-teal-900">
+                        {scheduledOpenCount > 0
+                          ? `Aplicará estas etapas em até ${scheduledOpenCount} agendamento(s) aberto(s) que ainda não entraram em banho/tosa.`
+                          : 'Aplicará estas etapas nos agendamentos em aberto que ainda não entraram em atendimento.'}
+                        {protectedApptCount > 0 &&
+                          ` (${protectedApptCount} em andamento/concluído(s) preservado(s))`}
+                        {customStagesModified && ' As etapas editadas serão salvas no serviço.'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 justify-end">
+                      <button
+                        type="button"
+                        onClick={() => setSyncConfirmOpen(false)}
+                        disabled={syncingStages}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSyncScheduledStages()}
+                        disabled={syncingStages}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-teal-800 disabled:opacity-50 transition"
+                      >
+                        {syncingStages ? (
+                          <RefreshCw size={12} className="animate-spin" />
+                        ) : (
+                          <Check size={12} strokeWidth={2.5} />
+                        )}
+                        {syncingStages ? 'Atualizando...' : 'Confirmar atualização'}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Grid das etapas */}
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">

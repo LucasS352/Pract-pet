@@ -75,3 +75,8 @@ docs/homologacao/render/
 scripts/qa-petshop-*.cjs
 scripts/repair-petshop-text.cjs
 docs/homologacao/
+
+# Artefatos locais de QA/auditoria (não vão para produção)
+tmp-video-review/
+docs/auditoria-*/
+docs/auditoria-*.json

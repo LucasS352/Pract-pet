@@ -81,8 +81,20 @@ export default function PetshopTutorsPage() {
       };
 
       if (editingTutor) {
-        await api.patch(`/petshop/tutors/${editingTutor.id}`, payload);
-        toast.success('Tutor atualizado com sucesso!');
+        const { data: savedTutor } = await api.patch(`/petshop/tutors/${editingTutor.id}`, payload);
+        const summary = savedTutor?.syncSummary;
+        const syncParts: string[] = [];
+        if (summary?.updatedAppointmentsCount > 0) {
+          syncParts.push(`${summary.updatedAppointmentsCount} atendimento(s) em aberto`);
+        }
+        if (summary?.updatedPackagesCount > 0) {
+          syncParts.push(`${summary.updatedPackagesCount} pacote(s) ativo(s)`);
+        }
+        toast.success(
+          syncParts.length > 0
+            ? `Tutor atualizado! Endereço sincronizado em ${syncParts.join(' e ')}.`
+            : 'Tutor atualizado com sucesso!',
+        );
       } else {
         await api.post('/petshop/tutors', payload);
         toast.success('Tutor cadastrado com sucesso!');
@@ -423,6 +435,12 @@ export default function PetshopTutorsPage() {
           />
           <span>Autoriza receber confirmações e lembretes automáticos via WhatsApp</span>
         </label>
+
+        {editingTutor && (
+          <p className="sm:col-span-2 rounded-xl border border-teal-200 bg-teal-50/70 px-3 py-2 text-[11px] text-teal-900">
+            Alterações de <strong>dados e endereço do tutor</strong> são aplicadas automaticamente no Táxi Dog de <strong>agendamentos em aberto</strong> e <strong>pacotes ativos</strong>. Atendimentos concluídos ou cancelados são preservados.
+          </p>
+        )}
 
         <button disabled={saving} className={`${primaryButton} sm:col-span-2 mt-2`}>{saving ? 'Salvando…' : 'Salvar alterações'}</button>
       </form>

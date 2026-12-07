@@ -4,6 +4,10 @@ import { CancelAppointmentModal } from './CancelAppointmentModal';
 import { RescheduleAppointmentModal } from './RescheduleAppointmentModal';
 import { ExchangePackageServiceModal, type ExchangePackageServiceTarget } from './ExchangePackageServiceModal';
 import {
+  SwapStandaloneServiceModal,
+  type SwapStandaloneServiceTarget,
+} from './SwapStandaloneServiceModal';
+import {
   EditAppointmentServicePriceModal,
   type EditAppointmentServicePriceTarget,
 } from './EditAppointmentServicePriceModal';
@@ -487,6 +491,7 @@ export default function PetshopAgendaPage() {
   const [notifyingId, setNotifyingId] = useState('');
   const [paymentItem, setPaymentItem] = useState<{ appointment: Appointment; total: number; prepay?: boolean; addonOnly?: boolean } | null>(null);
   const [exchangeTarget, setExchangeTarget] = useState<ExchangePackageServiceTarget | null>(null);
+  const [swapStandaloneTarget, setSwapStandaloneTarget] = useState<SwapStandaloneServiceTarget | null>(null);
   const [chargeNow, setChargeNow] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState('pix');
   const [receiving, setReceiving] = useState(false);
@@ -927,8 +932,16 @@ export default function PetshopAgendaPage() {
 
   // Agrupamento por dia (para visualização em colunas na semana)
   const completedCount = useMemo(
-    () => items.filter(i => i.status === 'delivered' || i.status === 'cancelled').length,
-    [items]
+    () => items.filter(i => i.status === 'delivered').length,
+    [items],
+  );
+  const cancelledCount = useMemo(
+    () => items.filter(i => i.status === 'cancelled').length,
+    [items],
+  );
+  const nonCancelledCount = useMemo(
+    () => items.filter(i => i.status !== 'cancelled').length,
+    [items],
   );
 
   const appointmentsByDay = useMemo(() => {
@@ -951,13 +964,13 @@ export default function PetshopAgendaPage() {
 
   // Indicadores (KPIs)
   const metrics = useMemo(() => {
-    const total = items.length;
+    const total = nonCancelledCount;
     const inCare = items.filter(i => ['checked_in', 'bathing', 'grooming', 'finishing'].includes(i.status)).length;
     const pending = items.filter(i => i.status === 'requested').length;
     const ready = items.filter(i => i.status === 'ready').length;
 
     return { total, inCare, pending, ready };
-  }, [items]);
+  }, [items, nonCancelledCount]);
 
   // Dia mais movimentado
   const busiestDayInsight = useMemo(() => {
@@ -2050,7 +2063,11 @@ export default function PetshopAgendaPage() {
               aria-label="Filtrar por status operacional"
               value={selectedStatus}
               onChange={e => setSelectedStatus(e.target.value)}
-              className="h-10 w-full cursor-pointer appearance-none rounded-xl border border-zinc-200 bg-white px-3 pr-8 text-xs font-medium text-zinc-700 outline-none shadow-2xs"
+              className={`h-10 w-full cursor-pointer appearance-none rounded-xl border px-3 pr-8 text-xs outline-none shadow-2xs transition ${
+                selectedStatus === 'cancelled'
+                  ? 'border-rose-300 bg-rose-50 font-semibold text-rose-800'
+                  : 'border-zinc-200 bg-white font-medium text-zinc-700'
+              }`}
             >
               <option value="all">Status</option>
               <option value="scheduled">Agendado</option>
@@ -2058,7 +2075,7 @@ export default function PetshopAgendaPage() {
               <option value="ready">Pronto</option>
               <option value="requested">Confirm. pendente</option>
               <option value="delivered">Concluído</option>
-              <option value="cancelled">Cancelado</option>
+              <option value="cancelled">{cancelledCount > 0 ? `Cancelado (${cancelledCount})` : 'Cancelado'}</option>
             </select>
             <ChevronRight size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 rotate-90 text-zinc-400 pointer-events-none" />
           </div>
@@ -2257,7 +2274,11 @@ export default function PetshopAgendaPage() {
                 aria-label="Filtrar por status operacional"
                 value={selectedStatus}
                 onChange={e => setSelectedStatus(e.target.value)}
-                className="h-10 cursor-pointer rounded-xl border border-zinc-200 bg-white px-2.5 text-xs font-medium text-zinc-700 outline-none hover:bg-zinc-50"
+                className={`h-10 cursor-pointer rounded-xl border px-2.5 text-xs outline-none transition ${
+                  selectedStatus === 'cancelled'
+                    ? 'border-rose-300 bg-rose-50 font-semibold text-rose-800 hover:bg-rose-100/70'
+                    : 'border-zinc-200 bg-white font-medium text-zinc-700 hover:bg-zinc-50'
+                }`}
               >
                 <option value="all">Status</option>
                 <option value="scheduled">Agendado</option>
@@ -2265,7 +2286,7 @@ export default function PetshopAgendaPage() {
                 <option value="ready">Pronto</option>
                 <option value="requested">Confirm. pendente</option>
                 <option value="delivered">Concluído</option>
-                <option value="cancelled">Cancelado</option>
+                <option value="cancelled">{cancelledCount > 0 ? `Cancelado (${cancelledCount})` : 'Cancelado'}</option>
               </select>
             </div>
 
@@ -2426,7 +2447,10 @@ export default function PetshopAgendaPage() {
             {(hasActiveFilters || hideCompleted) && (
               <span className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[11px] font-semibold text-zinc-600 tabular-nums">
                 Exibindo <strong className="text-zinc-900">{filteredItems.length}</strong> de{' '}
-                <strong className="text-zinc-900">{items.length}</strong>
+                <strong className="text-zinc-900">
+                  {selectedStatus === 'cancelled' ? cancelledCount : nonCancelledCount}
+                </strong>
+                {selectedStatus === 'cancelled' ? ' cancelado(s)' : ''}
               </span>
             )}
             {filterSummary.filteredPendingStandaloneTotal > 0 && (
@@ -3535,6 +3559,8 @@ export default function PetshopAgendaPage() {
             appointmentToCancel ||
             appointmentToReschedule ||
             exchangeTarget ||
+            swapStandaloneTarget ||
+            editPriceTarget ||
             stageModalItem ||
             paymentItem,
           )}
@@ -3845,6 +3871,16 @@ export default function PetshopAgendaPage() {
                     Boolean(svc.serviceId) &&
                     Boolean(svc.customerPackageId) &&
                     !['ready', 'delivered', 'cancelled', 'no_show'].includes(selectedAppointment.status);
+                  const canSwapStandalone =
+                    !isRestrictedStaff &&
+                    !['delivered', 'cancelled', 'no_show'].includes(selectedAppointment.status) &&
+                    !isComboChild &&
+                    !isCovered &&
+                    !isSwapDiff &&
+                    !isBundledIntoPackage &&
+                    !svc.chargedSaleId &&
+                    svc.serviceId !== PACKAGE_UPGRADE_SERVICE_ID &&
+                    ((!appointmentPayment && !selectedAppointment.isPaid) || isPostPaymentExtra);
                   const canRemove =
                     selectedAppointment.status !== 'delivered' &&
                     selectedAppointment.status !== 'cancelled' &&
@@ -3909,7 +3945,7 @@ export default function PetshopAgendaPage() {
                           </p>
                         )}
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
                         <span className={`font-bold tabular-nums ${isCovered || isComboChild || isBundledIntoPackage ? 'text-teal-700' : 'text-zinc-900'}`}>
                           {isCovered
                             ? 'Coberto (R$ 0,00)'
@@ -3919,6 +3955,33 @@ export default function PetshopAgendaPage() {
                             ? 'Incluso (R$ 0,00)'
                             : money(Number(svc.priceSnapshot || 0))}
                         </span>
+                        {canSwapStandalone && (
+                          <button
+                            type="button"
+                            disabled={savingExtraService}
+                            onClick={() =>
+                              setSwapStandaloneTarget({
+                                appointmentId: selectedAppointment.id,
+                                appointmentStatus: selectedAppointment.status,
+                                appointmentIsPaid: Boolean(appointmentPayment || selectedAppointment.isPaid),
+                                pet: selectedAppointment.pet,
+                                serviceRowId: svc.id,
+                                oldServiceId: svc.serviceId,
+                                oldServiceName: svc.nameSnapshot,
+                                oldServicePrice: Number(svc.priceSnapshot || 0),
+                                oldDurationMinutes: Number(svc.durationMinutes || 0),
+                                isPostPaymentExtra,
+                                currentProfessionalId:
+                                  selectedAppointment.professional?.id || selectedAppointment.professionalId || null,
+                              })
+                            }
+                            title="Trocar este serviço por outro neste atendimento"
+                            aria-label={`Trocar serviço ${formatSwapText(svc.nameSnapshot)}`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-semibold text-sky-800 hover:bg-sky-100 transition cursor-pointer"
+                          >
+                            <RefreshCw size={11} /> Trocar serviço
+                          </button>
+                        )}
                         {canExchange && (
                           <button
                             type="button"
@@ -4389,6 +4452,10 @@ export default function PetshopAgendaPage() {
                               ? 'bg-amber-50/70 border-amber-200 text-amber-950'
                               : h.kind === 'service_swapped'
                               ? 'bg-indigo-50/40 border-indigo-200 text-zinc-900'
+                              : h.kind === 'service_stages_synced' || h.kind === 'pet_profile_synced'
+                              ? 'bg-teal-50/40 border-teal-200 text-zinc-900'
+                              : h.kind === 'tutor_address_synced'
+                              ? 'bg-sky-50/40 border-sky-200 text-zinc-900'
                               : h.kind === 'service_value_updated'
                               ? 'bg-amber-50/50 border-amber-200 text-zinc-900'
                               : 'bg-white border-zinc-200 text-zinc-800'
@@ -4398,6 +4465,12 @@ export default function PetshopAgendaPage() {
                             <div className="flex items-center gap-1.5 flex-wrap">
                               {h.kind === 'service_swapped' && (
                                 <RefreshCw size={13} className="shrink-0 text-indigo-700" aria-hidden="true" />
+                              )}
+                              {(h.kind === 'service_stages_synced' || h.kind === 'pet_profile_synced') && (
+                                <RefreshCw size={13} className="shrink-0 text-teal-700" aria-hidden="true" />
+                              )}
+                              {h.kind === 'tutor_address_synced' && (
+                                <RefreshCw size={13} className="shrink-0 text-sky-700" aria-hidden="true" />
                               )}
                               {h.kind === 'service_value_updated' && (
                                 <Pencil size={12} className="shrink-0 text-amber-700" aria-hidden="true" />
@@ -5915,6 +5988,27 @@ export default function PetshopAgendaPage() {
             setSelectedAppointment(curr => (curr?.id === updated.id ? updated : curr));
             if (payNow || (chargeMode === 'charge_now' && differenceAmount > 0)) {
               void handleChargeAppointment(updated, false, true);
+            }
+          }
+          void loadAppointments(false);
+        }}
+      />
+      <SwapStandaloneServiceModal
+        target={swapStandaloneTarget}
+        services={services}
+        operators={operators}
+        onClose={() => setSwapStandaloneTarget(null)}
+        onSuccess={({ appointment, payNow }) => {
+          setSwapStandaloneTarget(null);
+          if (appointment) {
+            const hadPostPaymentExtras = Boolean(
+              selectedAppointment?.isPaid || appointmentPayment,
+            );
+            const updated = keepPaymentStatus(appointment, selectedAppointment || appointment);
+            setItems(curr => curr.map(row => (row.id === updated.id ? updated : row)));
+            setSelectedAppointment(curr => (curr?.id === updated.id ? updated : curr));
+            if (payNow) {
+              void handleChargeAppointment(updated, false, hadPostPaymentExtras);
             }
           }
           void loadAppointments(false);

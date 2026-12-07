@@ -55,6 +55,88 @@ export function serializeAppointmentTransport(transport: PetTransport | null): s
   return transport ? JSON.stringify({ transport }) : null;
 }
 
+export function splitAddressStreetAndNeighborhood(address?: string | null): {
+  street: string | null;
+  neighborhood: string | null;
+} {
+  const clean = String(address || '').trim();
+  if (!clean) return { street: null, neighborhood: null };
+  if (clean.includes(' - ')) {
+    const parts = clean.split(' - ');
+    return {
+      street: parts[0].trim() || null,
+      neighborhood: parts[1].trim() || null,
+    };
+  }
+  return { street: clean, neighborhood: null };
+}
+
+/** Atualiza endereço/referência do Táxi Dog preservando chaves irmãs (notas ou recibo) no JSON. */
+function sameAddressText(a: unknown, b: unknown): boolean {
+  const norm = (v: unknown) => String(v ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+  return norm(a) === norm(b);
+}
+
+export function patchTransportPayloadJson(
+  rawJson: string | null | undefined,
+  nextAddress: string | null | undefined,
+  nextReference: string | null | undefined,
+  addressChanged: boolean,
+  referenceChanged: boolean,
+  previous?: { address?: string | null; reference?: string | null },
+): string | null {
+  if (!rawJson?.trim().startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!parsed || typeof parsed !== 'object' || !parsed.transport || !parsed.transport.enabled) {
+      return null;
+    }
+    const currTransport = parsed.transport;
+    let dirty = false;
+    const updatedTransport: Record<string, any> = { ...currTransport };
+
+    // Com o endereço anterior informado, só segue o cadastro o táxi que ainda usava esse endereço (ou estava vazio):
+    // um endereço de busca combinado só para aquele atendimento não é sobrescrito.
+    const addressFollowsTutor =
+      !previous || !String(currTransport.address || '').trim() || sameAddressText(currTransport.address, previous.address);
+    const referenceFollowsTutor =
+      !previous ||
+      !String(currTransport.reference || '').trim() ||
+      sameAddressText(currTransport.reference, previous.reference);
+
+    if (addressChanged && addressFollowsTutor && nextAddress && nextAddress.trim()) {
+      const cleanAddr = nextAddress.trim();
+      const { street, neighborhood } = splitAddressStreetAndNeighborhood(cleanAddr);
+      if (
+        updatedTransport.address !== cleanAddr ||
+        updatedTransport.street !== street ||
+        updatedTransport.neighborhood !== neighborhood
+      ) {
+        updatedTransport.address = cleanAddr;
+        updatedTransport.street = street;
+        updatedTransport.neighborhood = neighborhood;
+        dirty = true;
+      }
+    }
+
+    if (referenceChanged && referenceFollowsTutor) {
+      const cleanRef = nextReference ? String(nextReference).trim() || null : null;
+      if ((updatedTransport.reference || null) !== cleanRef) {
+        updatedTransport.reference = cleanRef;
+        dirty = true;
+      }
+    }
+
+    if (!dirty) return null;
+    return JSON.stringify({
+      ...parsed,
+      transport: updatedTransport,
+    });
+  } catch {
+    return null;
+  }
+}
+
 export function hasTaxiPickup(mode: TaxiMode): boolean {
   return mode === 'round_trip' || mode === 'pickup_only';
 }

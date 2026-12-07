@@ -12,6 +12,12 @@ const ZERO = D(0);
 const money = (value: Prisma.Decimal) => value.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
 const ADMIN_ROLES = new Set(['admin', 'superadmin']);
 const VALID_PET_SIZES = new Set(['all', 'mini', 'small', 'medium', 'large', 'giant']);
+const OPEN_COMMISSION_STATES = ['PENDING', 'AWAITING_PAYMENT'];
+// Transações com laços de recálculo/criação em lote precisam de mais que os 5 s padrão do Prisma.
+const LONG_TX_OPTIONS = { timeout: 60_000, maxWait: 10_000 };
+const RECALC_PAGE_SIZE = 500;
+const RECALC_MAX_ROWS = 3000;
+const wantsRecalculation = (value: unknown) => value === true || value === 'true' || value === '1';
 
 const currentPeriod = () => {
   const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit' }).formatToParts(new Date());
@@ -80,18 +86,27 @@ export class PetshopCommissionsService {
     return { stageKey, serviceId, operatorId, size, kind, value };
   }
 
+  private async ensureTrackedStage(db: any, stageKey: string) {
+    const stageSettings = await db.tenantSettings.findUnique({ where: { id: 'petshop_stages' } });
+    const stages = (stageSettings?.paymentMethodsConfig as any)?.stages || [];
+    if (!stages.some((stage: any) => stage.key === stageKey && stage.trackProfessional)) {
+      throw new BadRequestException('Ative o rastreamento desta etapa antes de configurar comissão.');
+    }
+  }
+
   async saveRule(req: any, body: any) {
     this.assertAdmin(req);
     const input = this.validateRule(body);
     const db = await this.db();
 
+    // Regras novas valem para as próximas execuções; reescrever lançamentos pendentes é opcional e explícito.
+    const recalculatePending = wantsRecalculation(body?.recalculatePending);
+
     if (input.stageKey === 'service_added') {
-      return this.saveAddonRule(req, db, input);
+      return this.saveAddonRule(req, db, input, recalculatePending);
     }
 
-    const stageSettings = await db.tenantSettings.findUnique({ where: { id: 'petshop_stages' } });
-    const stages = (stageSettings?.paymentMethodsConfig as any)?.stages || [];
-    if (!stages.some((stage: any) => stage.key === input.stageKey && stage.trackProfessional)) throw new BadRequestException('Ative o rastreamento desta etapa antes de configurar comissão.');
+    await this.ensureTrackedStage(db, input.stageKey);
     if (input.serviceId && !await db.petService.findUnique({ where: { id: input.serviceId }, select: { id: true } })) throw new BadRequestException('Serviço inválido.');
     if (input.operatorId && !await db.operator.findUnique({ where: { id: input.operatorId }, select: { id: true } })) throw new BadRequestException('Colaborador inválido.');
     const scopeKey = this.buildScopeKey(input.stageKey, input.serviceId, input.operatorId, input.size);
@@ -110,14 +125,173 @@ export class PetshopCommissionsService {
           createdById: (req.user.sub || req.user.id),
         },
       });
-      return { ...created, size: input.size };
+      const syncRes = recalculatePending
+        ? await this.recalculatePendingForScopeInTx(tx, {
+            stageKey: input.stageKey,
+            serviceId: input.serviceId,
+            operatorId: input.operatorId,
+          })
+        : null;
+      return {
+        ...created,
+        size: input.size,
+        recalculatedPendingCount: syncRes?.recalculatedCount ?? 0,
+        recalculationTruncated: Boolean(syncRes?.truncated),
+      };
+    }, LONG_TX_OPTIONS);
+  }
+
+  /** Aplica ou remove um conjunto de regras (por porte/valor) para múltiplos serviços individuais em transação única. */
+  async applyRulesToServices(req: any, body: any) {
+    this.assertAdmin(req);
+    const stageKey = String(body?.stageKey || '').trim();
+    if (!/^[a-z0-9_-]{2,60}$/.test(stageKey)) {
+      throw new BadRequestException('Etapa inválida.');
+    }
+    if (stageKey === 'service_added') {
+      throw new BadRequestException('Regras de bônus de inclusão extra devem ser configuradas individualmente por serviço.');
+    }
+
+    const operatorId = body?.operatorId ? String(body.operatorId).trim() : null;
+    const rawTargets = Array.isArray(body?.targetServiceIds) ? body.targetServiceIds : [];
+    const targetServiceIds = Array.from(
+      new Set<string>(rawTargets.map((id: any) => String(id || '').trim()).filter(Boolean)),
+    );
+    const targetSet = new Set(targetServiceIds);
+
+    const rawRemovals = Array.isArray(body?.removeServiceIds) ? body.removeServiceIds : [];
+    const removeServiceIds = Array.from(
+      new Set<string>(rawRemovals.map((id: any) => String(id || '').trim()).filter(id => Boolean(id) && !targetSet.has(id))),
+    );
+
+    if (targetServiceIds.length === 0 && removeServiceIds.length === 0) {
+      throw new BadRequestException('Selecione ao menos um serviço para aplicar ou remover esta comissão.');
+    }
+    if (targetServiceIds.length > 200 || removeServiceIds.length > 200) {
+      throw new BadRequestException('Limite de 200 serviços por operação excedido.');
+    }
+
+    const rawRules = Array.isArray(body?.rules) ? body.rules : [];
+    if (targetServiceIds.length > 0 && (rawRules.length === 0 || rawRules.length > 20)) {
+      throw new BadRequestException('Informe entre 1 e 20 regras para aplicar aos serviços.');
+    }
+
+    const validatedRules = rawRules.map((item: any) =>
+      this.validateRule({
+        stageKey,
+        serviceId: null,
+        operatorId,
+        size: item?.size || 'all',
+        kind: item?.kind,
+        value: item?.value,
+      }),
+    );
+    const seenSizes = new Set<string>();
+    for (const ruleInput of validatedRules) {
+      if (seenSizes.has(ruleInput.size)) {
+        throw new BadRequestException('Não é permitido duplicar o mesmo porte na aplicação em lote.');
+      }
+      seenSizes.add(ruleInput.size);
+    }
+
+    const db = await this.db();
+    await this.ensureTrackedStage(db, stageKey);
+
+    if (operatorId && !(await db.operator.findUnique({ where: { id: operatorId }, select: { id: true } }))) {
+      throw new BadRequestException('Colaborador inválido.');
+    }
+
+    const allAffectedIds = [...targetServiceIds, ...removeServiceIds];
+    const foundServices = await db.petService.findMany({
+      where: { id: { in: allAffectedIds } },
+      select: { id: true, name: true, serviceType: true },
     });
+    if (foundServices.length !== allAffectedIds.length) {
+      throw new BadRequestException('Um ou mais serviços selecionados são inválidos.');
+    }
+    const comboTarget = foundServices.find(s => s.serviceType === 'COMBO');
+    if (comboTarget) {
+      throw new BadRequestException('Combos calculam comissões pelos serviços componentes; selecione apenas serviços individuais.');
+    }
+
+    const actorId = req.user.sub || req.user.id;
+    const recalculatePending = wantsRecalculation(body?.recalculatePending);
+    let txResult: { created: any[]; recalculatedPendingCount: number; recalculationTruncated: boolean };
+    try {
+      txResult = await db.$transaction(async tx => {
+        for (const removeId of removeServiceIds) {
+          await tx.petCommissionRule.updateMany({
+            where: { stageKey, serviceId: removeId, operatorId, active: true },
+            data: { active: false },
+          });
+        }
+
+        const created: any[] = [];
+        for (const serviceId of targetServiceIds) {
+          // Desativa regras anteriores do mesmo escopo (etapa + serviço + profissional) para evitar restos de portes antigos
+          await tx.petCommissionRule.updateMany({
+            where: { stageKey, serviceId, operatorId, active: true },
+            data: { active: false },
+          });
+          for (const ruleInput of validatedRules) {
+            const scopeKey = this.buildScopeKey(stageKey, serviceId, operatorId, ruleInput.size);
+            const latest = await tx.petCommissionRule.findFirst({
+              where: { scopeKey },
+              orderBy: { version: 'desc' },
+              select: { version: true },
+            });
+            const row = await tx.petCommissionRule.create({
+              data: {
+                stageKey,
+                serviceId,
+                operatorId,
+                kind: ruleInput.kind,
+                value: ruleInput.value,
+                scopeKey,
+                version: (latest?.version || 0) + 1,
+                createdById: actorId,
+              },
+            });
+            created.push({ ...row, size: ruleInput.size });
+          }
+        }
+
+        const syncRes = recalculatePending
+          ? await this.recalculatePendingForScopeInTx(tx, {
+              stageKey,
+              serviceIds: allAffectedIds,
+              operatorId,
+            })
+          : null;
+
+        return {
+          created,
+          recalculatedPendingCount: syncRes?.recalculatedCount ?? 0,
+          recalculationTruncated: Boolean(syncRes?.truncated),
+        };
+      }, LONG_TX_OPTIONS);
+    } catch (error: any) {
+      if (error?.code === 'P2002') {
+        throw new ConflictException('Outra alteração de comissão foi salva ao mesmo tempo. Atualize a tela e tente novamente.');
+      }
+      throw error;
+    }
+
+    return {
+      updatedServicesCount: targetServiceIds.length,
+      removedServicesCount: removeServiceIds.length,
+      rulesCreatedCount: txResult.created.length,
+      rules: txResult.created,
+      recalculatedPendingCount: txResult.recalculatedPendingCount,
+      recalculationTruncated: txResult.recalculationTruncated,
+    };
   }
 
   private async saveAddonRule(
     req: any,
     db: any,
     input: { stageKey: string; serviceId: string | null; operatorId: string | null; size: string; kind: string; value: Prisma.Decimal },
+    recalculatePending = false,
   ) {
     if (!input.serviceId) throw new BadRequestException('Selecione o serviço para configurar comissão de adição extra.');
     if (input.operatorId || input.size !== 'all') throw new BadRequestException('Comissão de serviço adicionado se aplica de forma fixa por serviço, sem filtro de porte ou profissional.');
@@ -163,8 +337,14 @@ export class PetshopCommissionsService {
             createdById: actorId,
           },
         });
-        return { ...created, size: 'all' };
+        const recalculatedPendingCount = recalculatePending
+          ? await this.recalculateAddonPendingInTx(tx, input.serviceId!, created)
+          : 0;
+        return { ...created, size: 'all', recalculatedPendingCount };
       }
+      const recalculatedPendingCount = recalculatePending
+        ? await this.recalculateAddonPendingInTx(tx, input.serviceId!, null)
+        : 0;
       return {
         id: latest?.id || null,
         scopeKey,
@@ -176,12 +356,14 @@ export class PetshopCommissionsService {
         value: '0',
         active: false,
         version: latest?.version || 0,
+        recalculatedPendingCount,
       };
-    });
+    }, LONG_TX_OPTIONS);
   }
 
-  async deleteRule(req: any, id: string) {
+  async deleteRule(req: any, id: string, options?: { recalculatePending?: unknown }) {
     this.assertAdmin(req);
+    const recalculatePending = wantsRecalculation(options?.recalculatePending);
     const db = await this.db();
     const rule = await db.petCommissionRule.findUnique({ where: { id } });
     if (!rule) throw new NotFoundException('Regra de comissão não encontrada.');
@@ -190,6 +372,7 @@ export class PetshopCommissionsService {
       if (rule.active) {
         await tx.petCommissionRule.update({ where: { id }, data: { active: false } });
       }
+      let recalculatedPendingCount = 0;
       if (rule.stageKey === 'service_added' && rule.serviceId) {
         const settingsKey = addonSettingsId(rule.serviceId);
         const existingSettingsRow = await tx.tenantSettings.findUnique({ where: { id: settingsKey }, select: { paymentMethodsConfig: true } });
@@ -204,9 +387,19 @@ export class PetshopCommissionsService {
           update: { paymentMethodsConfig: nextSettings as any },
           create: { id: settingsKey, paymentMethodsConfig: nextSettings as any },
         });
+        if (recalculatePending) {
+          recalculatedPendingCount = await this.recalculateAddonPendingInTx(tx, rule.serviceId, null);
+        }
+      } else if (recalculatePending) {
+        const syncRes = await this.recalculatePendingForScopeInTx(tx, {
+          stageKey: rule.stageKey,
+          serviceId: rule.serviceId,
+          operatorId: rule.operatorId,
+        });
+        recalculatedPendingCount = syncRes.recalculatedCount;
       }
-      return { deleted: true, id };
-    });
+      return { deleted: true, id, recalculatedPendingCount };
+    }, LONG_TX_OPTIONS);
   }
 
   async listRules(req: any) {
@@ -216,9 +409,20 @@ export class PetshopCommissionsService {
     return rows.map(r => ({ ...r, size: this.extractRuleSize(r.scopeKey) }));
   }
 
+  private normalizePetSize(petSize?: string | null): string {
+    const raw = petSize ? String(petSize).trim().toLowerCase() : '';
+    if (!raw || raw === 'all') return 'all';
+    if (raw.includes('mini')) return 'mini';
+    if (raw.includes('pequeno') || raw === 'small' || raw === 'p') return 'small';
+    if (raw.includes('médio') || raw.includes('medio') || raw === 'medium' || raw === 'm') return 'medium';
+    if (raw.includes('grande') || raw === 'large' || raw === 'g') return 'large';
+    if (raw.includes('gigante') || raw === 'giant' || raw === 'gg') return 'giant';
+    return VALID_PET_SIZES.has(raw) ? raw : 'all';
+  }
+
   // Precedência: serviço+profissional+porte > profissional > serviço > porte > etapa geral.
   private resolveRule(rules: any[], serviceId: string, operatorId: string, petSize?: string | null) {
-    const normPetSize = petSize ? String(petSize).trim().toLowerCase() : 'all';
+    const normPetSize = this.normalizePetSize(petSize);
     return rules
       .filter(r => {
         const ruleSize = this.extractRuleSize(r.scopeKey);
@@ -310,6 +514,312 @@ export class PetshopCommissionsService {
     }
   }
 
+  /** Recalcula um conjunto de lançamentos em aberto dado o atendimento carregado e cache de regras por etapa. */
+  private async syncCommissionRowsInTx(
+    tx: Prisma.TransactionClient,
+    pendingComms: any[],
+    appointment: any,
+    stageRulesCache: Map<string, any[]>,
+    options?: { zeroWhenNoRule?: boolean },
+  ): Promise<{ recalculatedCount: number; skippedNoRuleCount: number; updatedIds: string[] }> {
+    const bases = this.bases(appointment.services || []);
+    const petSize = appointment.pet?.size || null;
+    let recalculatedCount = 0;
+    let skippedNoRuleCount = 0;
+    const updatedIds: string[] = [];
+
+    for (const row of pendingComms) {
+      if (row.stageKey === 'service_added') continue;
+      const base = bases.get(row.appointmentServiceId);
+      const item = (appointment.services || []).find((s: any) => s.id === row.appointmentServiceId);
+      if (!base || !item) continue;
+
+      let rules = stageRulesCache.get(row.stageKey);
+      if (!rules) {
+        rules = await tx.petCommissionRule.findMany({ where: { stageKey: row.stageKey, active: true } });
+        stageRulesCache.set(row.stageKey, rules);
+      }
+
+      const rule = this.resolveRule(rules, item.serviceId, row.operatorId, petSize);
+      if (!rule) {
+        if (options?.zeroWhenNoRule) {
+          const changed =
+            !D(row.baseAmount).eq(base) ||
+            row.ruleKind !== 'NONE' ||
+            !D(row.ruleValue).eq(ZERO) ||
+            !D(row.amount).eq(ZERO);
+          if (changed) {
+            const guarded = await tx.petCommission.updateMany({
+              where: { id: row.id, state: { in: OPEN_COMMISSION_STATES }, closingId: null },
+              data: {
+                baseAmount: base,
+                ruleKind: 'NONE',
+                ruleValue: ZERO,
+                amount: ZERO,
+              },
+            });
+            if (guarded.count === 1) {
+              recalculatedCount += 1;
+              updatedIds.push(row.id);
+            }
+          }
+          continue;
+        }
+        skippedNoRuleCount += 1;
+        continue;
+      }
+
+      const nextAmount =
+        rule.kind === 'PERCENT'
+          ? money(base.mul(rule.value).div(100))
+          : rule.kind === 'FIXED'
+            ? money(D(rule.value))
+            : ZERO;
+
+      const changed =
+        !D(row.baseAmount).eq(base) ||
+        row.ruleId !== rule.id ||
+        row.ruleVersion !== rule.version ||
+        row.ruleKind !== rule.kind ||
+        !D(row.ruleValue).eq(D(rule.value)) ||
+        !D(row.amount).eq(nextAmount);
+
+      if (!changed) continue;
+
+      // Só altera se o lançamento continuar aberto: um fechamento aprovado em paralelo vence.
+      const guarded = await tx.petCommission.updateMany({
+        where: { id: row.id, state: { in: OPEN_COMMISSION_STATES }, closingId: null },
+        data: {
+          baseAmount: base,
+          ruleId: rule.id,
+          ruleVersion: rule.version,
+          ruleKind: rule.kind,
+          ruleValue: rule.value,
+          amount: nextAmount,
+        },
+      });
+      if (guarded.count !== 1) continue;
+      recalculatedCount += 1;
+      updatedIds.push(row.id);
+    }
+
+    return { recalculatedCount, skippedNoRuleCount, updatedIds };
+  }
+
+  /** Recalcula na mesma transação lançamentos de bônus de serviço extra (service_added) ainda sem fechamento. */
+  async recalculateAddonPendingInTx(
+    tx: Prisma.TransactionClient,
+    serviceId: string,
+    activeRuleOrNull: { id: string; version: number; value: Prisma.Decimal } | null,
+  ): Promise<number> {
+    if (!tx?.petCommission?.findMany || !tx?.petAppointment?.findMany) {
+      return 0;
+    }
+    const { rows: pendingRows } = await this.findOpenCommissionsPaged(tx, {
+      stageKey: 'service_added',
+      state: { in: OPEN_COMMISSION_STATES },
+      closingId: null,
+      appointmentService: { serviceId },
+    });
+    if (!pendingRows.length) return 0;
+
+    const appointmentIds = Array.from(new Set(pendingRows.map(r => r.appointmentId)));
+    const appointments = await tx.petAppointment.findMany({
+      where: { id: { in: appointmentIds } },
+      select: { id: true, status: true },
+    });
+    const activeAptIds = new Set(
+      appointments.filter(a => !['cancelled', 'no_show'].includes(a.status)).map(a => a.id),
+    );
+
+    let updated = 0;
+    for (const row of pendingRows) {
+      if (!activeAptIds.has(row.appointmentId)) continue;
+      if (activeRuleOrNull) {
+        const nextVal = money(D(activeRuleOrNull.value));
+        const changed =
+          row.ruleId !== activeRuleOrNull.id ||
+          row.ruleVersion !== activeRuleOrNull.version ||
+          row.ruleKind !== 'FIXED' ||
+          !D(row.ruleValue).eq(D(activeRuleOrNull.value)) ||
+          !D(row.amount).eq(nextVal);
+        if (!changed) continue;
+        const guarded = await tx.petCommission.updateMany({
+          where: { id: row.id, state: { in: OPEN_COMMISSION_STATES }, closingId: null },
+          data: {
+            ruleId: activeRuleOrNull.id,
+            ruleVersion: activeRuleOrNull.version,
+            ruleKind: 'FIXED',
+            ruleValue: activeRuleOrNull.value,
+            amount: nextVal,
+          },
+        });
+        if (guarded.count === 1) updated += 1;
+      } else {
+        const changed =
+          row.ruleKind !== 'NONE' || !D(row.ruleValue).eq(ZERO) || !D(row.amount).eq(ZERO);
+        if (!changed) continue;
+        const guarded = await tx.petCommission.updateMany({
+          where: { id: row.id, state: { in: OPEN_COMMISSION_STATES }, closingId: null },
+          data: {
+            ruleKind: 'NONE',
+            ruleValue: ZERO,
+            amount: ZERO,
+          },
+        });
+        if (guarded.count === 1) updated += 1;
+      }
+    }
+    return updated;
+  }
+
+  /** Recalcula na mesma transação comissões pendentes sem fechamento impactadas por alteração de regra/escopo. */
+  async recalculatePendingForScopeInTx(
+    tx: Prisma.TransactionClient,
+    params: {
+      stageKey?: string;
+      serviceId?: string | null;
+      serviceIds?: string[];
+      operatorId?: string | null;
+      commissionId?: string | null;
+      range?: { gte?: Date; lt?: Date };
+      zeroWhenNoRule?: boolean;
+    },
+  ): Promise<{ checkedCount: number; recalculatedCount: number; skippedNoRuleCount: number; updatedIds: string[]; truncated: boolean }> {
+    const empty = { checkedCount: 0, recalculatedCount: 0, skippedNoRuleCount: 0, updatedIds: [] as string[], truncated: false };
+    if (!tx?.petCommission?.findMany || !tx?.petCommissionRule?.findMany || !tx?.petAppointment?.findMany) {
+      return empty;
+    }
+    if (params.stageKey === 'service_added') {
+      return empty;
+    }
+
+    const where: any = {
+      state: { in: ['PENDING', 'AWAITING_PAYMENT'] },
+      closingId: null,
+      stageKey: params.stageKey ? params.stageKey : { not: 'service_added' },
+    };
+    if (params.serviceIds && params.serviceIds.length > 0) {
+      where.appointmentService = { serviceId: { in: params.serviceIds } };
+    } else if (params.serviceId) {
+      where.appointmentService = { serviceId: params.serviceId };
+    }
+    if (params.operatorId) where.operatorId = params.operatorId;
+    if (params.commissionId) where.id = params.commissionId;
+    if (params.range) where.executedAt = params.range;
+
+    const { rows: pendingRows, truncated } = await this.findOpenCommissionsPaged(tx, where);
+    if (!pendingRows.length) {
+      return empty;
+    }
+
+    const appointmentIds = Array.from(new Set(pendingRows.map(r => r.appointmentId)));
+    const appointmentMap = new Map<string, any>();
+    for (let i = 0; i < appointmentIds.length; i += RECALC_PAGE_SIZE) {
+      const chunk = await tx.petAppointment.findMany({
+        where: { id: { in: appointmentIds.slice(i, i + RECALC_PAGE_SIZE) } },
+        include: {
+          pet: { select: { size: true } },
+          services: { include: { service: true, customerPackageItem: true } },
+        },
+      });
+      for (const apt of chunk) appointmentMap.set(apt.id, apt);
+    }
+    const stageRulesCache = new Map<string, any[]>();
+
+    let recalculatedCount = 0;
+    let skippedNoRuleCount = 0;
+    const updatedIds: string[] = [];
+
+    for (const appointmentId of appointmentIds) {
+      const appointment = appointmentMap.get(appointmentId);
+      if (!appointment || ['cancelled', 'no_show'].includes(appointment.status)) continue;
+      const groupRows = pendingRows.filter(r => r.appointmentId === appointmentId);
+      const res = await this.syncCommissionRowsInTx(tx, groupRows, appointment, stageRulesCache, {
+        zeroWhenNoRule: params.zeroWhenNoRule,
+      });
+      recalculatedCount += res.recalculatedCount;
+      skippedNoRuleCount += res.skippedNoRuleCount;
+      updatedIds.push(...res.updatedIds);
+    }
+
+    return {
+      checkedCount: pendingRows.length,
+      recalculatedCount,
+      skippedNoRuleCount,
+      updatedIds,
+      truncated,
+    };
+  }
+
+  /** Lê lançamentos em aberto em páginas (sem o corte silencioso de 500); acima do teto sinaliza truncated. */
+  private async findOpenCommissionsPaged(tx: Prisma.TransactionClient, where: any): Promise<{ rows: any[]; truncated: boolean }> {
+    const rows: any[] = [];
+    let cursorId: string | null = null;
+    for (;;) {
+      const page: any[] = await tx.petCommission.findMany({
+        where,
+        orderBy: { id: 'asc' },
+        take: RECALC_PAGE_SIZE,
+        ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+      });
+      rows.push(...page);
+      if (page.length < RECALC_PAGE_SIZE) return { rows, truncated: false };
+      if (rows.length >= RECALC_MAX_ROWS) return { rows, truncated: true };
+      cursorId = page[page.length - 1].id;
+    }
+  }
+
+  /** Recalcula comissões ainda em aberto (PENDING / AWAITING_PAYMENT) de um atendimento após mudança de porte/valor do pet. */
+  async recalculateOpenAppointmentInTx(tx: Prisma.TransactionClient, appointmentId: string): Promise<number> {
+    if (!tx?.petCommission?.findMany || !tx?.petCommissionRule?.findMany || !tx?.petAppointment?.findUnique) {
+      return 0;
+    }
+    const pendingComms = await tx.petCommission.findMany({
+      where: {
+        appointmentId,
+        state: { in: ['PENDING', 'AWAITING_PAYMENT'] },
+      },
+    });
+    if (!pendingComms.length) return 0;
+
+    const appointment = await tx.petAppointment.findUnique({
+      where: { id: appointmentId },
+      include: {
+        pet: { select: { size: true } },
+        services: { include: { service: true, customerPackageItem: true } },
+      },
+    });
+    if (!appointment || ['delivered', 'cancelled', 'no_show'].includes(appointment.status)) {
+      return 0;
+    }
+
+    const stageRulesCache = new Map<string, any[]>();
+    const result = await this.syncCommissionRowsInTx(tx, pendingComms, appointment, stageRulesCache);
+    return result.recalculatedCount;
+  }
+
+  /** Recalcula lançamentos ainda não fechados (PENDING / AWAITING_PAYMENT, sem closingId) pelas regras ativas atuais. */
+  async recalculatePending(req: any, body: any) {
+    this.assertAdmin(req);
+    const db = await this.db();
+    const operatorId = body?.operatorId ? String(body.operatorId).trim() : null;
+    const commissionId = body?.commissionId ? String(body.commissionId).trim() : null;
+    const hasWindow = Boolean(body?.period || body?.from || body?.to);
+    const range = hasWindow ? this.reportRange(body) : undefined;
+
+    // Sem regra aplicável o lançamento é mantido como está (skippedNoRuleCount), nunca zerado automaticamente.
+    return db.$transaction(
+      tx =>
+        this.recalculatePendingForScopeInTx(tx, {
+          operatorId,
+          commissionId,
+          range,
+        }),
+      LONG_TX_OPTIONS,
+    );
+  }
+
   async reverseAppointmentInTx(tx: Prisma.TransactionClient, appointmentId: string, actorId: string, reason: string) {
     const rows = await tx.petCommission.findMany({ where: { appointmentId, state: { not: 'REVERSED' } } });
     for (const row of rows) {
@@ -324,6 +834,46 @@ export class PetshopCommissionsService {
     return { gte: new Date(Date.UTC(year, month - 1, 1, 3)), lt: new Date(Date.UTC(year, month, 1, 3)) };
   }
 
+  private parseBrtDayStart(ymd: string): Date {
+    const match = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.exec(String(ymd || '').trim());
+    if (!match) throw new BadRequestException('Informe as datas no formato AAAA-MM-DD.');
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const probe = new Date(Date.UTC(year, month - 1, day));
+    if (
+      probe.getUTCFullYear() !== year ||
+      probe.getUTCMonth() !== month - 1 ||
+      probe.getUTCDate() !== day
+    ) {
+      throw new BadRequestException('Data inválida; use AAAA-MM-DD.');
+    }
+    return new Date(Date.UTC(year, month - 1, day, 3));
+  }
+
+  private reportRange(query: any): { gte?: Date; lt?: Date } | undefined {
+    const fromRaw = query?.from ? String(query.from).trim() : '';
+    const toRaw = query?.to ? String(query.to).trim() : '';
+    if (fromRaw || toRaw) {
+      const range: { gte?: Date; lt?: Date } = {};
+      if (fromRaw) range.gte = this.parseBrtDayStart(fromRaw);
+      if (toRaw) {
+        const endStart = this.parseBrtDayStart(toRaw);
+        range.lt = new Date(endStart.getTime() + 86_400_000);
+      }
+      if (range.gte && range.lt && range.gte >= range.lt) {
+        throw new BadRequestException('A data inicial não pode ser posterior à data final.');
+      }
+      return range;
+    }
+
+    const period = String(query?.period || currentPeriod()).trim();
+    if (period === 'all') return undefined;
+    if (period === 'last_30d') return { gte: new Date(Date.now() - 30 * 86_400_000) };
+    if (period === 'last_90d') return { gte: new Date(Date.now() - 90 * 86_400_000) };
+    return this.periodRange(period);
+  }
+
   private inconsistency(row: { baseAmount: Prisma.Decimal; ruleKind: string; ruleValue: Prisma.Decimal; amount: Prisma.Decimal }) {
     const expected = row.ruleKind === 'PERCENT' ? money(D(row.baseAmount).mul(row.ruleValue).div(100))
       : row.ruleKind === 'FIXED' ? money(D(row.ruleValue)) : ZERO;
@@ -335,30 +885,42 @@ export class PetshopCommissionsService {
   async report(req: any, query: any) {
     this.assertAdmin(req);
     const db = await this.db();
-    const period = String(query.period || currentPeriod());
-    const where: any = { executedAt: this.periodRange(period) };
+    const period = query?.from || query?.to
+      ? `${query.from || ''}..${query.to || ''}`
+      : String(query?.period || currentPeriod()).trim();
+    const range = this.reportRange(query);
+    const where: any = {};
+    if (range) where.executedAt = range;
     if (query.operatorId) where.operatorId = String(query.operatorId);
     if (query.state) where.state = String(query.state);
     if (query.serviceId) where.appointmentService = { serviceId: String(query.serviceId) };
     const rows = await db.petCommission.findMany({ where, include: { operator: { select: { id: true, name: true } }, appointment: { select: { id: true, startsAt: true, pet: { select: { name: true, size: true } }, customer: { select: { name: true } } } }, appointmentService: { select: { serviceId: true, nameSnapshot: true } }, adjustments: true }, orderBy: [{ executedAt: 'desc' }, { id: 'desc' }] });
-    const adjustments = await db.petCommissionAdjustment.findMany({ where: { createdAt: this.periodRange(period), ...(query.state ? { state: String(query.state) } : {}), commission: { ...(query.operatorId ? { operatorId: String(query.operatorId) } : {}), ...(query.serviceId ? { appointmentService: { serviceId: String(query.serviceId) } } : {}) } }, include: { commission: { include: { operator: { select: { id: true, name: true } }, appointment: { select: { id: true, startsAt: true, pet: { select: { name: true, size: true } }, customer: { select: { name: true } } } }, appointmentService: { select: { serviceId: true, nameSnapshot: true } } } } }, orderBy: { createdAt: 'desc' } });
+    const adjustments = await db.petCommissionAdjustment.findMany({ where: { ...(range ? { createdAt: range } : {}), ...(query.state ? { state: String(query.state) } : {}), commission: { ...(query.operatorId ? { operatorId: String(query.operatorId) } : {}), ...(query.serviceId ? { appointmentService: { serviceId: String(query.serviceId) } } : {}) } }, include: { commission: { include: { operator: { select: { id: true, name: true } }, appointment: { select: { id: true, startsAt: true, pet: { select: { name: true, size: true } }, customer: { select: { name: true } } } }, appointmentService: { select: { serviceId: true, nameSnapshot: true } } } } }, orderBy: { createdAt: 'desc' } });
     const totals = { generated: ZERO, pending: ZERO, approved: ZERO, paid: ZERO, reversed: ZERO, awaitingPayment: ZERO };
     const byOperator = new Map<string, { id: string; name: string; procedures: number; amount: Prisma.Decimal }>();
     const byService = new Map<string, { serviceId: string; name: string; procedures: number; amount: Prisma.Decimal }>();
     for (const row of rows) {
       const adjusted = D(row.amount);
-      if (row.state !== 'REVERSED' && row.state !== 'AWAITING_PAYMENT') totals.generated = totals.generated.plus(adjusted);
+      // Um lançamento pago e depois estornado continua contando como pago: o débito vem do ajuste negativo
+      // criado no estorno. Sem isso a janela que cobre os dois eventos mostrava -X em vez de 0.
+      const paidThenReversed = row.state === 'REVERSED' && Boolean(row.paidAt);
+      const counts = paidThenReversed || (row.state !== 'REVERSED' && row.state !== 'AWAITING_PAYMENT');
+      if (counts) totals.generated = totals.generated.plus(adjusted);
       const bucket = row.state === 'AWAITING_PAYMENT' ? 'awaitingPayment' : row.state.toLowerCase() as 'pending' | 'approved' | 'paid' | 'reversed';
       totals[bucket] = totals[bucket].plus(adjusted);
+      if (paidThenReversed) totals.paid = totals.paid.plus(adjusted);
       const op = byOperator.get(row.operatorId) || { id: row.operatorId, name: row.operator.name, procedures: 0, amount: ZERO };
-      op.procedures++; if (row.state !== 'REVERSED' && row.state !== 'AWAITING_PAYMENT') op.amount = op.amount.plus(adjusted); byOperator.set(row.operatorId, op);
+      op.procedures++; if (counts) op.amount = op.amount.plus(adjusted); byOperator.set(row.operatorId, op);
       const service = byService.get(row.appointmentService.serviceId) || { serviceId: row.appointmentService.serviceId, name: row.appointmentService.nameSnapshot, procedures: 0, amount: ZERO };
-      service.procedures++; if (row.state !== 'REVERSED' && row.state !== 'AWAITING_PAYMENT') service.amount = service.amount.plus(adjusted); byService.set(service.serviceId, service);
+      service.procedures++; if (counts) service.amount = service.amount.plus(adjusted); byService.set(service.serviceId, service);
     }
     for (const adjustment of adjustments) {
       const amount = D(adjustment.amount);
       totals.generated = totals.generated.plus(amount);
-      totals[adjustment.state.toLowerCase() as 'pending' | 'approved' | 'paid'] = totals[adjustment.state.toLowerCase() as 'pending' | 'approved' | 'paid'].plus(amount);
+      const bucket = adjustment.state === 'AWAITING_PAYMENT'
+        ? 'awaitingPayment'
+        : adjustment.state.toLowerCase() as keyof typeof totals;
+      if (bucket in totals) totals[bucket] = totals[bucket].plus(amount);
       const original = adjustment.commission;
       const op = byOperator.get(original.operatorId) || { id: original.operatorId, name: original.operator.name, procedures: 0, amount: ZERO };
       op.amount = op.amount.plus(amount); byOperator.set(op.id, op);

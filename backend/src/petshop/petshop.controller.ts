@@ -62,6 +62,7 @@ export class PetshopController {
   @Get('services/:id/calculate-price') calculateServicePrice(@Param('id') id: string, @Query() query: any) { return this.petshop.calculateServicePrice(id, query); }
   @Post('services') createService(@Body() body: any) { return this.petshop.createService(body); }
   @Patch('services/:id') updateService(@Param('id') id: string, @Body() body: any) { return this.petshop.updateService(id, body); }
+  @Post('services/:id/sync-stages') syncServiceStages(@Param('id') id: string, @Body() body: any, @Req() req: any) { return this.petshop.syncServiceStagesToScheduledAppointments(id, body, req); }
   @Delete('services/:id') removeService(@Param('id') id: string) { return this.petshop.removeService(id); }
 
   @Get('pending-reservations') pendingReservations() { return this.petshop.pendingReservations(); }
@@ -73,6 +74,15 @@ export class PetshopController {
   @Post('appointments/:id/exchange-package-service')
   async exchangeAppointmentPackageService(@Param('id') id: string, @Body() body: any, @Req() req: any) {
     return this.packages.exchangeAppointmentPackageService(id, body, await this.resolvePackageActor(req, body));
+  }
+  @Post('appointments/:id/services/:serviceRowId/swap')
+  swapAppointmentService(
+    @Param('id') id: string,
+    @Param('serviceRowId') serviceRowId: string,
+    @Body() body: any,
+    @Req() req: any,
+  ) {
+    return this.petshop.swapAppointmentService(id, serviceRowId, body, req);
   }
   @Patch('appointments/:id/services/:serviceRowId/price')
   updateAppointmentServicePrice(
@@ -92,9 +102,11 @@ export class PetshopController {
   @Post('appointments/:id/taxi-departure') taxiDeparture(@Param('id') id: string, @Body() body: any) { return this.whatsapp.sendTaxiDogDeparture(id, body?.direction); }
 
   @Get('commissions/rules') commissionRules(@Req() req: any) { return this.commissions.listRules(req); }
+  @Post('commissions/rules/apply-bulk') applyCommissionRulesBulk(@Req() req: any, @Body() body: any) { return this.commissions.applyRulesToServices(req, body); }
   @Post('commissions/rules') saveCommissionRule(@Req() req: any, @Body() body: any) { return this.commissions.saveRule(req, body); }
-  @Delete('commissions/rules/:id') deleteCommissionRule(@Req() req: any, @Param('id') id: string) { return this.commissions.deleteRule(req, id); }
+  @Delete('commissions/rules/:id') deleteCommissionRule(@Req() req: any, @Param('id') id: string, @Query('recalculatePending') recalculatePending?: string) { return this.commissions.deleteRule(req, id, { recalculatePending }); }
   @Get('commissions/report') commissionReport(@Req() req: any, @Query() query: any) { return this.commissions.report(req, query); }
+  @Post('commissions/recalculate-pending') recalculatePendingCommissions(@Req() req: any, @Body() body: any) { return this.commissions.recalculatePending(req, body); }
   @Get('commissions/closings') commissionClosings(@Req() req: any) { return this.commissions.closings(req); }
   @Post('commissions/closings/:period/approve') approveCommissions(@Req() req: any, @Param('period') period: string) { return this.commissions.approve(req, period); }
   @Post('commissions/closings/:period/pay') payCommissions(@Req() req: any, @Param('period') period: string, @Body() body: any) { return this.commissions.pay(req, period, body?.reference); }

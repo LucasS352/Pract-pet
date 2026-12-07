@@ -50,6 +50,8 @@ import PetshopServicesPage from './pages/petshop/PetshopServicesPage';
 import PetshopProductsPage from './pages/petshop/PetshopProductsPage';
 import PetshopTeamPage from './pages/petshop/PetshopTeamPage';
 import PetshopCommissionsPage from './pages/petshop/PetshopCommissionsPage';
+import PetshopCommissionTablePage from './pages/petshop/PetshopCommissionTablePage';
+import PetshopCommissionEmployeesPage from './pages/petshop/PetshopCommissionEmployeesPage';
 import PetClientPortalPage from './pages/petshop/PetClientPortalPage';
 import PetshopMassEditPage from './pages/petshop/PetshopMassEditPage';
 import PetshopStockEntryPage from './pages/petshop/PetshopStockEntryPage';
@@ -285,8 +287,12 @@ function App() {
           <Route path="whatsapp" element={<PetshopWhatsappPage />} />
           <Route path="equipe" element={<PetshopTeamPage />} />
           <Route path="equipe/comissoes" element={<PetshopCommissionsPage />} />
+          <Route path="equipe/comissoes/tabela" element={<PetshopCommissionTablePage />} />
+          <Route path="equipe/comissoes/funcionarios" element={<PetshopCommissionEmployeesPage />} />
           <Route path="equipe/comissoes/regras" element={<Navigate to="/petshop/equipe/comissoes" replace />} />
           <Route path="comissoes" element={<PetshopCommissionsPage />} />
+          <Route path="comissoes/tabela" element={<PetshopCommissionTablePage />} />
+          <Route path="comissoes/funcionarios" element={<PetshopCommissionEmployeesPage />} />
           <Route path="comissoes/regras" element={<Navigate to="/petshop/equipe/comissoes" replace />} />
           <Route path="fornecedores" element={<PetshopSuppliersPage />} />
           <Route path="pedidos-compra" element={<PetshopPurchaseOrdersPage />} />

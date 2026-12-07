@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   X,
   Plus,
@@ -6,19 +7,29 @@ import {
   RotateCcw,
   Save,
   CheckCircle2,
+  Copy,
   Sparkles,
   Droplets,
   Scissors,
   LogIn,
-  Layers,
   Info,
-  Sliders,
+  ShieldCheck,
+  Table2,
   Workflow,
 } from 'lucide-react';
 import { api } from '@/lib/api';
 import { toast } from 'sonner';
-import { ALL_PETSHOP_STAGES, type PetshopStageItem, normalizeStages } from './types';
-import { primaryButton, secondaryButton } from './ui';
+import { ALL_PETSHOP_STAGES, type PetService, type PetshopStageItem, normalizeStages } from './types';
+import {
+  formatCommissionRuleValue,
+  summarizeCommissionRulesByStage,
+  type CommissionOperatorRef,
+  type CommissionRuleRecord,
+} from './commission-service-table';
+import {
+  ApplyCommissionToServicesModal,
+  type ApplyCommissionSourcePayload,
+} from './ApplyCommissionToServicesModal';
 
 interface ManageStoreStagesModalProps {
   isOpen: boolean;
@@ -42,6 +53,11 @@ export const ManageStoreStagesModal: React.FC<ManageStoreStagesModalProps> = ({
 }) => {
   const [stages, setStages] = useState<PetshopStageItem[]>([]);
   const [commissionRules, setCommissionRules] = useState<Record<string, { kind: string; value: string }>>({});
+  const [initialGeneralRules, setInitialGeneralRules] = useState<Record<string, { kind: string; value: string }>>({});
+  const [allRules, setAllRules] = useState<CommissionRuleRecord[]>([]);
+  const [servicesList, setServicesList] = useState<PetService[]>([]);
+  const [operatorsList, setOperatorsList] = useState<CommissionOperatorRef[]>([]);
+  const [applySource, setApplySource] = useState<ApplyCommissionSourcePayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -52,19 +68,47 @@ export const ManageStoreStagesModal: React.FC<ManageStoreStagesModalProps> = ({
   const [newPosition, setNewPosition] = useState<'after_bathing' | 'after_grooming' | 'before_ready'>('after_bathing');
   const [newColor, setNewColor] = useState('indigo');
 
-  useEffect(() => {
-    if (!isOpen) return;
-    loadStages();
-  }, [isOpen]);
+  const syncCommissionState = useCallback((fetchedRules: CommissionRuleRecord[]) => {
+    setAllRules(fetchedRules);
+    // Filtra exclusivamente as regras globais padrão (*:*:all) para evitar confundir ou sobrescrever regras por serviço/porte/profissional.
+    const generalMap = Object.fromEntries(
+      fetchedRules
+        .filter(rule => !rule.serviceId && !rule.operatorId && (!rule.size || rule.size === 'all'))
+        .map(rule => [rule.stageKey, { kind: rule.kind, value: String(rule.value ?? '0') }]),
+    );
+    setCommissionRules(generalMap);
+    setInitialGeneralRules(generalMap);
+  }, []);
 
-  const loadStages = async () => {
+  const refreshRulesData = useCallback(async () => {
+    try {
+      const [rulesRes, svcRes, opRes] = await Promise.all([
+        api.get<CommissionRuleRecord[]>('/petshop/commissions/rules'),
+        api.get<PetService[]>('/petshop/services').catch(() => ({ data: [] })),
+        api.get<CommissionOperatorRef[]>('/operators').catch(() => ({ data: [] })),
+      ]);
+      const fetchedRules = Array.isArray(rulesRes.data) ? rulesRes.data : [];
+      syncCommissionState(fetchedRules);
+      setServicesList(Array.isArray(svcRes.data) ? svcRes.data : []);
+      setOperatorsList(Array.isArray(opRes.data) ? opRes.data : []);
+    } catch {
+      // Mantém dados atuais em caso de falha transitória ao atualizar após aplicação em lote
+    }
+  }, [syncCommissionState]);
+
+  const loadStages = useCallback(async () => {
     setLoading(true);
     try {
-      const [res, rulesRes] = await Promise.all([
+      const [res, rulesRes, svcRes, opRes] = await Promise.all([
         api.get<PetshopStageItem[]>('/petshop/stages'),
-        api.get<{ stageKey: string; serviceId: string | null; operatorId: string | null; kind: string; value: string }[]>('/petshop/commissions/rules'),
+        api.get<CommissionRuleRecord[]>('/petshop/commissions/rules'),
+        api.get<PetService[]>('/petshop/services').catch(() => ({ data: [] })),
+        api.get<CommissionOperatorRef[]>('/operators').catch(() => ({ data: [] })),
       ]);
-      setCommissionRules(Object.fromEntries(rulesRes.data.filter(rule => !rule.serviceId && !rule.operatorId).map(rule => [rule.stageKey, { kind: rule.kind, value: rule.value }])));
+      const fetchedRules = Array.isArray(rulesRes.data) ? rulesRes.data : [];
+      syncCommissionState(fetchedRules);
+      setServicesList(Array.isArray(svcRes.data) ? svcRes.data : []);
+      setOperatorsList(Array.isArray(opRes.data) ? opRes.data : []);
       if (Array.isArray(res.data) && res.data.length > 0) {
         setStages(normalizeStages(res.data));
       } else {
@@ -75,7 +119,27 @@ export const ManageStoreStagesModal: React.FC<ManageStoreStagesModalProps> = ({
     } finally {
       setLoading(false);
     }
-  };
+  }, [syncCommissionState]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    void loadStages();
+  }, [isOpen, loadStages]);
+
+  const stageSummaries = useMemo(
+    () =>
+      summarizeCommissionRulesByStage({
+        rules: allRules,
+        services: servicesList,
+        operators: operatorsList,
+        stages: stages.map(s => ({
+          key: s.key,
+          label: s.label,
+          trackProfessional: Boolean(s.trackProfessional),
+        })),
+      }),
+    [allRules, servicesList, operatorsList, stages],
+  );
 
   const handleLabelChange = (key: string, newName: string) => {
     setStages(prev =>
@@ -180,7 +244,27 @@ export const ManageStoreStagesModal: React.FC<ManageStoreStagesModalProps> = ({
 
     setSaving(true);
     try {
-      await api.put('/petshop/stages', { stages, commissionRules: stages.filter(stage => stage.trackProfessional).map(stage => ({ stageKey: stage.key, ...(commissionRules[stage.key] || { kind: 'NONE', value: '0' }) })) });
+      // Envia atualização de regra global apenas se o usuário alterou ou se já havia fallback/regra global definida,
+      // preservando intactas todas as regras específicas por serviço, porte ou profissional.
+      const changedCommissionRules = stages
+        .filter(stage => stage.trackProfessional)
+        .flatMap(stage => {
+          const curr = commissionRules[stage.key] || { kind: 'NONE', value: '0' };
+          const init = initialGeneralRules[stage.key];
+          const wasModified =
+            curr.kind !== (init?.kind || 'NONE') ||
+            String(Number(curr.value || 0)) !== String(Number(init?.value || 0));
+          const hasSpecific = (stageSummaries[stage.key]?.specificRulesCount || 0) > 0;
+          if (!wasModified && !init && hasSpecific) {
+            return [];
+          }
+          return [{ stageKey: stage.key, kind: curr.kind, value: curr.value }];
+        });
+
+      await api.put('/petshop/stages', {
+        stages,
+        commissionRules: changedCommissionRules,
+      });
       toast.success('Etapas da loja salvas com sucesso!');
       onUpdated?.();
       onClose();
@@ -236,11 +320,19 @@ export const ManageStoreStagesModal: React.FC<ManageStoreStagesModalProps> = ({
             <Info size={18} className="text-teal-700 shrink-0 mt-0.5" />
             <div className="text-xs text-teal-950 space-y-1">
               <p className="font-semibold">
-                Flexibilidade Total para o seu Pet Shop:
+                Etapas da Loja &amp; Vínculo com Comissões:
               </p>
               <p className="text-teal-900">
-                Você pode renomear qualquer etapa para o termo que sua equipe já utiliza (ex: trocar <em>Banho</em> por <em>Lavatório & Spa</em>, ou <em>Finalização</em> por <em>Secador & Perfume</em>). As etapas criadas aqui ficam disponíveis para todos os serviços da loja.
+                Renomeie ou crie etapas operacionais (ex.: <em>Lavatório &amp; Spa</em>). Se alguma etapa possuir regras específicas por <strong>Serviço / Porte / Profissional</strong>, elas aparecem listadas dentro da etapa e <strong>nunca são sobrescritas</strong> ao salvar.
               </p>
+              <Link
+                to="/petshop/equipe/comissoes/tabela"
+                onClick={onClose}
+                className="inline-flex items-center gap-1.5 font-bold text-teal-800 underline hover:text-teal-950"
+              >
+                <Table2 size={13} />
+                Abrir Tabela de Comissões por Serviço →
+              </Link>
             </div>
           </div>
 
@@ -405,16 +497,255 @@ export const ManageStoreStagesModal: React.FC<ManageStoreStagesModalProps> = ({
                       <input type="checkbox" checked={Boolean(st.trackProfessional)} disabled={st.key === 'checked_in'} onChange={e => handleTrackChange(st.key, e.target.checked)} className="h-4 w-4 accent-teal-700 disabled:opacity-50" />
                       Rastrear profissional responsável
                     </label>
-                    {st.trackProfessional && <div className="flex w-full flex-col gap-1 sm:w-44">
-                      <label className="text-xs font-medium text-zinc-700">Comissão
-                        <select value={commissionRules[st.key]?.kind || 'NONE'} onChange={e => setCommissionRules(prev => ({ ...prev, [st.key]: { kind: e.target.value, value: '0' } }))} className="mt-1 min-h-10 w-full rounded-lg border border-zinc-300 bg-white px-2 text-xs">
-                          <option value="NONE">Sem comissão</option><option value="PERCENT">Percentual</option><option value="FIXED">Valor fixo</option>
-                        </select>
-                      </label>
-                      {(commissionRules[st.key]?.kind || 'NONE') !== 'NONE' && <label className="text-xs font-medium text-zinc-700">{commissionRules[st.key]?.kind === 'PERCENT' ? 'Percentual (%)' : 'Valor (R$)'}
-                        <input type="number" min="0" max={commissionRules[st.key]?.kind === 'PERCENT' ? 100 : undefined} step="0.01" value={commissionRules[st.key]?.value || '0'} onChange={e => setCommissionRules(prev => ({ ...prev, [st.key]: { kind: prev[st.key]?.kind || 'NONE', value: e.target.value } }))} className="mt-1 min-h-10 w-full rounded-lg border border-zinc-300 bg-white px-2 text-xs" />
-                      </label>}
-                    </div>}
+                    {st.trackProfessional && (() => {
+                      const summary = stageSummaries[st.key];
+                      const specificCount = summary?.specificRulesCount || 0;
+                      const profiles = summary?.commissionProfiles || [];
+                      const currentGeneralKind = commissionRules[st.key]?.kind || 'NONE';
+                      const currentGeneralValue = Number(commissionRules[st.key]?.value || 0);
+                      const hasDraftGeneralRule =
+                        currentGeneralKind !== 'NONE' && Number.isFinite(currentGeneralValue) && currentGeneralValue > 0;
+                      const uncoveredServices = summary?.uncoveredStageServices || [];
+                      const eligibleServices = summary?.eligibleStageServices || [];
+                      const fallbackTargets = hasDraftGeneralRule
+                        ? summary?.generalRule?.isActivePositive
+                          ? summary.generalFallbackServices
+                          : eligibleServices.filter(
+                              svc => !profiles.some(p => !p.isGlobalScope && p.effectiveServices.some(e => e.id === svc.id)),
+                            )
+                        : [];
+
+                      return (
+                        <div className="w-full border-t border-zinc-200/70 pt-2.5 mt-0.5 space-y-2.5">
+                          <div className="space-y-1.5">
+                            <div className="flex flex-col sm:flex-row sm:items-end gap-2">
+                              <label className="text-[11px] font-semibold text-zinc-700 flex-1">
+                                Regra padrão geral da etapa (fallback para todos os serviços)
+                                <select
+                                  value={currentGeneralKind}
+                                  onChange={e =>
+                                    setCommissionRules(prev => ({
+                                      ...prev,
+                                      [st.key]: { kind: e.target.value, value: '0' },
+                                    }))
+                                  }
+                                  className="mt-1 min-h-9 w-full rounded-lg border border-zinc-300 bg-white px-2.5 text-xs text-zinc-800"
+                                >
+                                  <option value="NONE">
+                                    {specificCount > 0
+                                      ? 'Sem regra padrão geral (usar apenas regras por serviço/porte)'
+                                      : 'Sem comissão padrão geral'}
+                                  </option>
+                                  <option value="PERCENT">Percentual padrão (%)</option>
+                                  <option value="FIXED">Valor fixo padrão (R$)</option>
+                                </select>
+                              </label>
+
+                              {currentGeneralKind !== 'NONE' && (
+                                <label className="text-[11px] font-semibold text-zinc-700 sm:w-36">
+                                  {currentGeneralKind === 'PERCENT' ? 'Percentual (%)' : 'Valor fixo (R$)'}
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    max={currentGeneralKind === 'PERCENT' ? 100 : undefined}
+                                    step="0.01"
+                                    value={commissionRules[st.key]?.value || '0'}
+                                    onChange={e =>
+                                      setCommissionRules(prev => ({
+                                        ...prev,
+                                        [st.key]: {
+                                          kind: prev[st.key]?.kind || 'NONE',
+                                          value: e.target.value,
+                                        },
+                                      }))
+                                    }
+                                    className="mt-1 min-h-9 w-full rounded-lg border border-zinc-300 bg-white px-2.5 text-xs font-bold text-zinc-900"
+                                  />
+                                </label>
+                              )}
+                            </div>
+
+                            {hasDraftGeneralRule && eligibleServices.length > 0 && (
+                              <div className="rounded-lg border border-teal-200/80 bg-teal-50/45 px-2.5 py-2 text-[11px] space-y-1.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-semibold text-teal-950">
+                                    {fallbackTargets.length > 0
+                                      ? `Aplicando regra padrão geral em ${fallbackTargets.length} ${fallbackTargets.length === 1 ? 'serviço sem regra própria' : 'serviços sem regra própria'}:`
+                                      : 'Todos os serviços desta etapa já possuem regra específica (fallback em reserva).'}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setApplySource({
+                                        stageKey: st.key,
+                                        stageLabel: st.label,
+                                        operatorId: null,
+                                        operatorName: 'Todos os profissionais',
+                                        summaryText: formatCommissionRuleValue(
+                                          currentGeneralKind,
+                                          currentGeneralValue,
+                                        ),
+                                        templateRules: [
+                                          {
+                                            size: 'all',
+                                            kind: currentGeneralKind,
+                                            value: currentGeneralValue,
+                                          },
+                                        ],
+                                        sourceServiceIds: [],
+                                      })
+                                    }
+                                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-[#0d6e5a] px-2.5 py-1 text-[11px] font-bold text-white transition hover:bg-[#0b5c4b]"
+                                  >
+                                    <Copy size={12} />
+                                    Marcar / escolher serviços ({eligibleServices.length})
+                                  </button>
+                                </div>
+                                {fallbackTargets.length > 0 && (
+                                  <div className="flex flex-wrap gap-1">
+                                    {fallbackTargets.map(svc => (
+                                      <span
+                                        key={svc.id}
+                                        className="rounded-md border border-teal-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-teal-900"
+                                      >
+                                        {svc.name}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          {specificCount > 0 && summary && (
+                            <div className="rounded-lg border border-emerald-200/80 bg-emerald-50/55 p-2.5 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-900">
+                                  <ShieldCheck size={13} className="text-emerald-700 shrink-0" />
+                                  {specificCount} {specificCount === 1 ? 'regra específica vinculada' : 'regras específicas vinculadas'} a esta etapa
+                                  {eligibleServices.length > 0 && (
+                                    <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-bold text-teal-800 border border-emerald-200">
+                                      {eligibleServices.length - uncoveredServices.length} de {eligibleServices.length} serviços com comissão
+                                    </span>
+                                  )}
+                                </span>
+                                <Link
+                                  to="/petshop/equipe/comissoes/tabela"
+                                  onClick={onClose}
+                                  className="text-[11px] font-bold text-teal-800 underline hover:text-teal-950"
+                                >
+                                  Ver na Tabela de Comissões →
+                                </Link>
+                              </div>
+
+                              <div className="space-y-2">
+                                {profiles.map(profile => {
+                                  const sourceServiceIds = profile.explicitServices
+                                    .map(ref => ref.serviceId)
+                                    .filter((id): id is string => Boolean(id));
+                                  const canApplyToOthers =
+                                    profile.templateRules.some(r => r.kind !== 'NONE' && r.value > 0) &&
+                                    eligibleServices.length > 0;
+
+                                  return (
+                                    <div
+                                      key={profile.profileKey}
+                                      className="rounded-lg border border-emerald-200/80 bg-white/95 p-2.5 space-y-2"
+                                    >
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="min-w-0 space-y-0.5">
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <span className="text-xs font-extrabold text-emerald-800 tabular-nums">
+                                              {profile.summaryText}
+                                            </span>
+                                            {profile.isGlobalScope && (
+                                              <span className="rounded bg-teal-50 px-1.5 py-0.5 text-[10px] font-bold text-teal-800 border border-teal-200">
+                                                Regra global por porte
+                                              </span>
+                                            )}
+                                            {profile.operatorId && (
+                                              <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-700">
+                                                {profile.operatorName}
+                                              </span>
+                                            )}
+                                          </div>
+                                        </div>
+
+                                        {canApplyToOthers && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setApplySource({
+                                                stageKey: st.key,
+                                                stageLabel: st.label,
+                                                operatorId: profile.operatorId,
+                                                operatorName: profile.operatorName,
+                                                summaryText: profile.summaryText,
+                                                templateRules: profile.templateRules,
+                                                sourceServiceIds,
+                                              })
+                                            }
+                                            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-[#0d6e5a] px-2.5 py-1.5 text-[11px] font-bold text-white shadow-2xs transition hover:bg-[#0b5c4b]"
+                                          >
+                                            <Copy size={12} />
+                                            {profile.remainingStageServicesCount > 0 && !profile.isGlobalScope
+                                              ? `Aplicar / marcar serviços (${profile.effectiveServices.length}/${eligibleServices.length})`
+                                              : `Marcar / desmarcar serviços (${profile.effectiveServices.length}/${eligibleServices.length})`}
+                                          </button>
+                                        )}
+                                      </div>
+
+                                      <div className="space-y-1">
+                                        <span className="text-[10px] font-semibold uppercase tracking-wide text-zinc-500 block">
+                                          Serviços aplicando esta comissão ({profile.effectiveServices.length})
+                                        </span>
+                                        {profile.effectiveServices.length > 0 ? (
+                                          <div className="flex flex-wrap gap-1">
+                                            {profile.effectiveServices.map(svc => (
+                                              <span
+                                                key={svc.id}
+                                                className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50/70 px-2 py-0.5 text-[11px] font-semibold text-emerald-950"
+                                              >
+                                                {svc.name}
+                                              </span>
+                                            ))}
+                                          </div>
+                                        ) : (
+                                          <span className="text-[11px] text-zinc-500">
+                                            Nenhum serviço ativo vinculado no momento.
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {!hasDraftGeneralRule && uncoveredServices.length > 0 && (
+                            <div className="rounded-lg border border-amber-200/80 bg-amber-50/55 px-2.5 py-2 space-y-1">
+                              <span className="text-[11px] font-semibold text-amber-950 block">
+                                {uncoveredServices.length}{' '}
+                                {uncoveredServices.length === 1
+                                  ? 'serviço desta etapa ainda está sem comissão:'
+                                  : 'serviços desta etapa ainda estão sem comissão:'}
+                              </span>
+                              <div className="flex flex-wrap gap-1">
+                                {uncoveredServices.map(svc => (
+                                  <span
+                                    key={svc.id}
+                                    className="rounded-md border border-amber-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-amber-900"
+                                  >
+                                    {svc.name}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {/* Ações / Badges */}
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -481,6 +812,19 @@ export const ManageStoreStagesModal: React.FC<ManageStoreStagesModalProps> = ({
           </div>
         </div>
       </div>
+
+      <ApplyCommissionToServicesModal
+        source={applySource}
+        services={servicesList}
+        rules={allRules}
+        operators={operatorsList}
+        stages={stages}
+        onClose={() => setApplySource(null)}
+        onApplied={async () => {
+          await refreshRulesData();
+          onUpdated?.();
+        }}
+      />
     </div>
   );
 };

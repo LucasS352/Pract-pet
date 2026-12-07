@@ -1172,6 +1172,77 @@ describe('PetshopPackagesService & PetshopWhatsappService', () => {
         }),
       ]));
     });
+
+    it('ao trocar serviço em pacote com check-in já feito (checked_in), ajusta as próximas etapas e mantém status checked_in', async () => {
+      const h = buildExchangeHarness({ appointmentStatus: 'checked_in' });
+      h.prismaMock.petService.findUnique.mockResolvedValueOnce({
+        id: 'svc-somente-tosa',
+        name: 'Somente Tosa',
+        category: 'Tosa',
+        active: true,
+        price: 80,
+        durationMinutes: 60,
+        serviceType: 'INDIVIDUAL',
+        customStages: ['checked_in', 'grooming', 'finishing', 'ready'],
+        pricingRules: [],
+        comboItems: [],
+      });
+
+      const res = await h.pkgService.exchangeSessionService('pkg-1', {
+        appointmentId: 'apt-1',
+        oldAppointmentServiceId: 'asvc-banho-1',
+        newServiceId: 'svc-somente-tosa',
+        reason: 'Tutor mudou no check-in',
+      }, { userId: 'u-1', name: 'Lucas' });
+
+      const updatedCall = h.updatedAppointmentCalls[0];
+      expect(updatedCall.status).toBeUndefined(); // nunca reseta status (mantém checked_in)
+      expect(updatedCall.customStages).toEqual(['checked_in', 'grooming', 'finishing', 'ready']);
+      expect(res.appointment.resolvedStages).toEqual(['checked_in', 'grooming', 'finishing', 'ready']);
+    });
+
+    it('permite trocar serviço reservado no pacote quando agendamento está confirmado (confirmed) ajustando etapas', async () => {
+      const h = buildExchangeHarness({ appointmentStatus: 'confirmed' });
+
+      const res = await h.pkgService.exchangeSessionService('pkg-1', {
+        appointmentId: 'apt-1',
+        oldAppointmentServiceId: 'asvc-banho-1',
+        newServiceId: 'svc-tosa',
+        reason: 'Ajuste após confirmação',
+      }, { userId: 'u-1', name: 'Lucas' });
+
+      expect(h.updatedAppointmentCalls[0].customStages).toContain('grooming');
+      expect(res.appointment.resolvedStages).toContain('grooming');
+    });
+
+    it('preserva etapa intermediária em curso (bathing) nas etapas consolidadas quando pacote em andamento troca para serviço sem banho', async () => {
+      const h = buildExchangeHarness({ appointmentStatus: 'bathing' });
+      h.prismaMock.petService.findUnique.mockResolvedValueOnce({
+        id: 'svc-somente-tosa',
+        name: 'Somente Tosa',
+        category: 'Tosa',
+        active: true,
+        price: 80,
+        durationMinutes: 60,
+        serviceType: 'INDIVIDUAL',
+        customStages: ['checked_in', 'grooming', 'finishing', 'ready'],
+        pricingRules: [],
+        comboItems: [],
+      });
+
+      const res = await h.pkgService.exchangeSessionService('pkg-1', {
+        appointmentId: 'apt-1',
+        oldAppointmentServiceId: 'asvc-banho-1',
+        newServiceId: 'svc-somente-tosa',
+        reason: 'Decidido no banho',
+      }, { userId: 'u-1', name: 'Lucas' });
+
+      const keys = (res.appointment.resolvedStages as any[]).map((st: any) => (typeof st === 'string' ? st : st?.key));
+      expect(keys).toContain('checked_in');
+      expect(keys).toContain('bathing');
+      expect(keys).toContain('grooming');
+      expect(keys).toContain('ready');
+    });
   });
 
   describe('PetshopPackagesService — Cancelamento de Contrato com/sem Cancelamento de Agendamentos', () => {

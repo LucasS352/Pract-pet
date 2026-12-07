@@ -408,8 +408,23 @@ export default function PetshopPetsPage() {
     setSaving(true);
     try {
       if (editingPetId) {
-        await api.patch(`/petshop/pets/${editingPetId}`, petForm);
-        toast.success(`Ficha de ${petForm.name} atualizada com sucesso!`);
+        const { data: savedPet } = await api.patch(`/petshop/pets/${editingPetId}`, petForm);
+        const summary = savedPet?.syncSummary;
+        const syncParts: string[] = [];
+        if (summary?.updatedAppointmentsCount > 0) {
+          syncParts.push(`${summary.updatedAppointmentsCount} atendimento(s) em aberto`);
+        }
+        if (summary?.updatedPackagesCount > 0) {
+          syncParts.push(`${summary.updatedPackagesCount} pacote(s) ativo(s)`);
+        }
+        if (summary?.recalculatedCommissionsCount > 0) {
+          syncParts.push(`${summary.recalculatedCommissionsCount} comissão(ões) recalculada(s)`);
+        }
+        toast.success(
+          syncParts.length > 0
+            ? `Ficha de ${petForm.name} atualizada! Sincronizado: ${syncParts.join(', ')}.`
+            : `Ficha de ${petForm.name} atualizada com sucesso!`,
+        );
       } else {
         await api.post('/petshop/pets', petForm);
         toast.success(`Pet ${petForm.name} cadastrado com sucesso!`);
@@ -2313,6 +2328,12 @@ export default function PetshopPetsPage() {
                 onChange={event => setPetForm({ ...petForm, behavior: event.target.value })}
               />
             </label>
+
+            {editingPetId && (
+              <p className="sm:col-span-2 rounded-xl border border-teal-200 bg-teal-50/70 px-3 py-2 text-[11px] text-teal-900">
+                Alterações de <strong>porte, espécie, pelagem ou dados do pet</strong> são aplicadas automaticamente nos <strong>atendimentos em aberto</strong> (incluindo comissões pendentes e comanda) e nos <strong>pacotes ativos</strong>. Atendimentos concluídos ou cancelados não são modificados.
+              </p>
+            )}
 
             <div className="sm:col-span-2 flex justify-end gap-2 pt-2">
               <button

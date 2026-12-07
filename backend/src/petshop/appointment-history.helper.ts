@@ -22,6 +22,23 @@ const IN_CARE_OR_DONE_STATUSES = new Set([
   'delivered',
 ]);
 
+const NON_STAGE_HISTORY_KINDS = new Set([
+  'service_added',
+  'service_swapped',
+  'service_value_updated',
+  'service_stages_synced',
+  'pet_profile_synced',
+  'tutor_address_synced',
+  'prepayment',
+  'additional_charge',
+  'additional_charge_reversed',
+]);
+
+function isNonStageEventEntry(h: any): boolean {
+  if (!h) return false;
+  return Boolean((h.kind && NON_STAGE_HISTORY_KINDS.has(String(h.kind))) || h.rescheduledFrom);
+}
+
 export function stageKeyOf(stage: any): string {
   return typeof stage === 'string' ? stage : String(stage?.key || '');
 }
@@ -79,6 +96,35 @@ export function resolveChosenServicesStages(services: any[], pricing?: PetshopPr
     stagesLists.push(pricing.suggestStages(service?.name || service?.nameSnapshot, service?.category));
   }
   return pricing.consolidateStages(stagesLists);
+}
+
+const NON_INTERMEDIATE_STAGES = new Set([
+  'requested',
+  'scheduled',
+  'confirmed',
+  'checked_in',
+  'ready',
+  'delivered',
+  'cancelled',
+  'no_show',
+]);
+
+/** Garante que uma troca de serviço em curso não remova a etapa ativa atual do agendamento. */
+export function preserveActiveIntermediateStage(
+  stages: any[],
+  currentStatus: string,
+  pricing?: PetshopPricingService,
+): any[] {
+  if (!currentStatus || NON_INTERMEDIATE_STAGES.has(currentStatus)) {
+    return stages;
+  }
+  const hasCurrentStage = stages.some(st => stageKeyOf(st) === currentStatus);
+  if (hasCurrentStage) return stages;
+  const fallbackList = [
+    ...stages,
+    { key: currentStatus, label: STAGE_LABELS_PT[currentStatus] || currentStatus },
+  ];
+  return pricing ? pricing.consolidateStages([fallbackList]) : fallbackList;
 }
 
 export function buildPastSessionStageHistory(params: {
@@ -194,7 +240,11 @@ export function enrichAppointmentHistory<T extends Record<string, any>>(
 
   const isInCareOrDone = IN_CARE_OR_DONE_STATUSES.has(String(apt.status || ''));
   const hasStageExecutionsInHistory = existingHistory.some(
-    h => h && !h.skipped && ['checked_in', 'bathing', 'grooming', 'finishing', 'ready'].includes(String(h.status || '')),
+    h =>
+      h &&
+      !h.skipped &&
+      !isNonStageEventEntry(h) &&
+      ['checked_in', 'bathing', 'grooming', 'finishing', 'ready'].includes(String(h.status || '')),
   );
   const needsHistoryReconstruction =
     isInCareOrDone &&
@@ -307,18 +357,9 @@ export function enrichAppointmentHistory<T extends Record<string, any>>(
       );
     }
 
-    // Preserva entradas não-duplicadas anteriores (ex: service_added, service_swapped, service_value_updated, reagendamento, prepayment)
+    // Preserva entradas não-duplicadas anteriores (ex: service_added, service_swapped, service_value_updated, service_stages_synced, pet_profile_synced, tutor_address_synced, reagendamento, prepayment)
     const nonStageEntries = existingHistory.filter(
-      h =>
-        h &&
-        (h.kind === 'service_added' ||
-          h.kind === 'service_swapped' ||
-          h.kind === 'service_value_updated' ||
-          h.kind === 'prepayment' ||
-          h.kind === 'additional_charge' ||
-          h.kind === 'additional_charge_reversed' ||
-          h.rescheduledFrom ||
-          h.status === 'scheduled'),
+      h => h && (isNonStageEventEntry(h) || h.status === 'scheduled'),
     );
     nextHistory = [...nonStageEntries, ...reconstructed];
   }
