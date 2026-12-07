@@ -117,3 +117,105 @@ describe('Appointment creation customer address persistence', () => {
     expect(tx.customer.update).not.toHaveBeenCalled();
   });
 });
+
+describe('Batch multi-pet appointment creation', () => {
+  const makeBatchService = () => {
+    const pets: Record<string, any> = {
+      'pet-1': { id: 'pet-1', name: 'Lala', active: true, customerId: 'cust-1', species: 'dog', size: 'small', coatType: 'short', customer: { id: 'cust-1', address: null } },
+      'pet-2': { id: 'pet-2', name: 'Lilica', active: true, customerId: 'cust-1', species: 'dog', size: 'small', coatType: 'short', customer: { id: 'cust-1', address: null } },
+    };
+    let createdCount = 0;
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'op-1' }]),
+      petAppointment: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockImplementation(({ data }) => {
+          createdCount += 1;
+          return Promise.resolve({ id: `apt-${createdCount}`, status: data.status, petId: data.petId });
+        }),
+        findUnique: jest.fn().mockImplementation(({ where }) => Promise.resolve({
+          id: where.id,
+          status: 'scheduled',
+          pet: where.id === 'apt-1' ? { id: 'pet-1', name: 'Lala' } : { id: 'pet-2', name: 'Lilica' },
+          customer: { id: 'cust-1', name: 'Rafaela', address: 'Rua das Flores, 10 - Centro' },
+          professional: null,
+          services: [],
+        })),
+      },
+      petAppointmentService: { create: jest.fn().mockResolvedValue({ id: 'aps-1' }) },
+      customer: { update: jest.fn().mockResolvedValue({ id: 'cust-1' }) },
+    };
+    const prisma = {
+      pet: { findUnique: jest.fn(({ where }) => Promise.resolve(pets[where.id] || null)) },
+      petService: { findMany: jest.fn().mockResolvedValue([{ id: 'svc-1', name: 'Banho', category: 'bath', price: 50, durationMinutes: 60, serviceType: 'SERVICE', pricingRules: [], comboItems: [] }]) },
+      storeSetting: { findUnique: jest.fn().mockResolvedValue(null) },
+      $transaction: jest.fn(cb => cb(tx)),
+    };
+    const whatsapp = { enqueueAppointmentEvent: jest.fn().mockResolvedValue(undefined) };
+    const service = Object.create(PetshopService.prototype);
+    (service as any).prisma = async () => prisma;
+    (service as any).tenantContext = { get: () => ({ tenantId: 't1', userId: 'u1' }) };
+    (service as any).pricing = {
+      resolvePriceAndDuration: () => ({ price: 50, durationMinutes: 60, matchedRule: null }),
+      suggestStages: () => [],
+      consolidateStages: () => [],
+      resolveAppointmentStages: () => [],
+    };
+    (service as any).resolveUserDisplayName = jest.fn().mockResolvedValue('Atendente');
+    (service as any).whatsapp = whatsapp;
+    return { service, tx, prisma, whatsapp };
+  };
+
+  it('creates one appointment per pet inside a single transaction and persists zeroed shared Taxi Dog on second pet', async () => {
+    const { service, tx, prisma, whatsapp } = makeBatchService();
+    const res = await service.createAppointmentsBatch({
+      items: [
+        {
+          petId: 'pet-1',
+          startsAt: '2026-12-07T12:00:00.000Z',
+          serviceIds: ['svc-1'],
+          saveAddressToCustomer: true,
+          customerAddress: 'Rua das Flores, 10 - Centro',
+          transport: { enabled: true, mode: 'both', fee: 40, street: 'Rua das Flores, 10', neighborhood: 'Centro', address: 'Rua das Flores, 10 - Centro' },
+        },
+        {
+          petId: 'pet-2',
+          startsAt: '2026-12-07T12:00:00.000Z',
+          serviceIds: ['svc-1'],
+          saveAddressToCustomer: true,
+          customerAddress: 'Rua das Flores, 10 - Centro',
+          transport: { enabled: true, mode: 'both', fee: 0, coveredByPackage: false, street: 'Rua das Flores, 10', neighborhood: 'Centro', address: 'Rua das Flores, 10 - Centro' },
+        },
+      ],
+    });
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(res.count).toBe(2);
+    expect(res.appointments).toHaveLength(2);
+    expect(res.appointments[0].transport?.fee).toBe(40);
+    expect(res.appointments[1].transport?.enabled).toBe(true);
+    expect(res.appointments[1].transport?.fee).toBe(0);
+    expect(tx.customer.update).toHaveBeenCalledTimes(1);
+    expect(whatsapp.enqueueAppointmentEvent).toHaveBeenCalledTimes(2);
+  });
+
+  it('prefixes errors with the failing pet name inside a batch', async () => {
+    const { service, tx } = makeBatchService();
+    tx.petAppointment.findFirst
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: 'conflict-1' });
+    await expect(service.createAppointmentsBatch({
+      items: [
+        { petId: 'pet-1', startsAt: '2026-12-07T12:00:00.000Z', serviceIds: ['svc-1'], professionalId: 'op-1' },
+        { petId: 'pet-2', startsAt: '2026-12-07T12:00:00.000Z', serviceIds: ['svc-1'], professionalId: 'op-1' },
+      ],
+    })).rejects.toThrow('[Lilica] Este profissional já possui um atendimento nesse horário.');
+  });
+
+  it('rejects empty batch payload before touching database', async () => {
+    const { service, prisma } = makeBatchService();
+    await expect(service.createAppointmentsBatch({ items: [] })).rejects.toThrow('pelo menos um agendamento');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+});

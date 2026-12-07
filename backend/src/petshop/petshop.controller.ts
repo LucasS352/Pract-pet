@@ -70,6 +70,7 @@ export class PetshopController {
   @Get('appointments') listAppointments(@Query('from') from?: string, @Query('to') to?: string) { return this.petshop.listAppointments(from, to); }
   @Get('appointments/overdue-pickups') overduePickups(@Query('before') before?: string) { return this.petshop.listOverduePickups(before); }
   @Post('appointments') createAppointment(@Body() body: any) { return this.petshop.createAppointment(body); }
+  @Post('appointments/batch') createAppointmentsBatch(@Body() body: any) { return this.petshop.createAppointmentsBatch(body); }
   @Post('appointments/:id/checkout') prepareCheckout(@Param('id') id: string, @Body() body: any) { return this.petshop.prepareCheckout(id, body?.prepay === true, body?.addonOnly === true); }
   @Post('appointments/:id/exchange-package-service')
   async exchangeAppointmentPackageService(@Param('id') id: string, @Body() body: any, @Req() req: any) {

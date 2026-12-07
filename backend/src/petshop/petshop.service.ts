@@ -2355,14 +2355,13 @@ export class PetshopService {
     });
   }
 
-  async createAppointment(data: any) {
-    const prisma = await this.prisma();
-    const { userId } = this.tenantContext.get();
+  private async prepareAppointmentCreation(prisma: any, userId: string | undefined, operatorName: string | null, data: any, itemLabel?: string) {
+    const labelPrefix = itemLabel ? `${itemLabel}: ` : '';
     const petId = requiredText(data.petId, 'Pet');
     const serviceIds: string[] = Array.from(new Set<string>(Array.isArray(data.serviceIds) ? data.serviceIds.map(String) : []));
-    if (!serviceIds.length) throw new BadRequestException('Selecione pelo menos um serviço.');
+    if (!serviceIds.length) throw new BadRequestException(`${labelPrefix}Selecione pelo menos um serviço.`);
     const startsAt = optionalDate(data.startsAt, 'Início');
-    if (!startsAt) throw new BadRequestException('Data e hora são obrigatórias.');
+    if (!startsAt) throw new BadRequestException(`${labelPrefix}Data e hora são obrigatórias.`);
     const [pet, services] = await Promise.all([
       prisma.pet.findUnique({ where: { id: petId }, include: { customer: true } }),
       prisma.petService.findMany({
@@ -2380,8 +2379,9 @@ export class PetshopService {
         },
       }),
     ]);
-    if (!pet || !pet.active) throw new BadRequestException('Pet inválido.');
-    if (services.length !== serviceIds.length) throw new BadRequestException('Um ou mais serviços são inválidos.');
+    if (!pet || !pet.active) throw new BadRequestException(`${labelPrefix}Pet inválido.`);
+    const petLabelPrefix = itemLabel ? `${pet.name}: ` : '';
+    if (services.length !== serviceIds.length) throw new BadRequestException(`${petLabelPrefix}Um ou mais serviços são inválidos.`);
 
     const petChar = { species: pet.species, size: pet.size, coatType: pet.coatType };
     let totalMinutes = 0;
@@ -2479,8 +2479,6 @@ export class PetshopService {
     }
     const resolvedStages = this.pricing.consolidateStages(stagesLists);
 
-    const operatorName = await this.resolveUserDisplayName(prisma, userId);
-
     const isCompletedCreate = Boolean(data.completed);
     const initialStatus = isCompletedCreate ? 'delivered' : (data.status === 'requested' ? 'requested' : 'scheduled');
     let effectiveProfessionalId = professionalId;
@@ -2522,157 +2520,221 @@ export class PetshopService {
       });
     }
 
-    const created = await prisma.$transaction(async tx => {
-      if (!isCompletedCreate) {
-        if (typeof tx.$queryRaw === 'function') {
-          await tx.$queryRaw`SELECT id FROM pets WHERE id = ${petId} FOR UPDATE`;
-        }
-        const petConflict = await tx.petAppointment.findFirst({
-          where: {
-            petId,
-            status: { notIn: ['cancelled', 'no_show'] },
-            startsAt: { lt: endsAt },
-            endsAt: { gt: startsAt },
-          },
-        });
-        if (petConflict) {
-          throw new ConflictException('Este pet já possui um atendimento nesse horário.');
-        }
-      }
-      if (effectiveProfessionalId && !isCompletedCreate) {
-        const professional = await tx.$queryRaw<Array<{ id: string }>>(
-          Prisma.sql`SELECT id FROM operators WHERE id = ${effectiveProfessionalId} AND active = 1 FOR UPDATE`,
-        );
-        if (!professional.length) throw new BadRequestException('Profissional inválido.');
-        const conflict = await tx.petAppointment.findFirst({ where: {
-          professionalId: effectiveProfessionalId, status: { notIn: ['cancelled', 'no_show'] }, startsAt: { lt: endsAt }, endsAt: { gt: startsAt },
-        } });
-        if (conflict) throw new ConflictException('Este profissional já possui um atendimento nesse horário.');
-      }
-      if (
-        shouldSaveToCustomer &&
-        (nextCustomerAddress || nextCustomerReference) &&
-        typeof tx?.customer?.update === 'function'
-      ) {
-        await tx.customer.update({
-          where: { id: pet.customerId },
-          data: {
-            ...(nextCustomerAddress ? { address: nextCustomerAddress } : {}),
-            ...(nextCustomerReference ? { reference: nextCustomerReference } : {}),
-          },
-        });
-      }
+    return {
+      data,
+      petId,
+      pet,
+      startsAt,
+      endsAt,
+      plannedServices,
+      transport,
+      shouldSaveToCustomer,
+      nextCustomerAddress,
+      nextCustomerReference,
+      professionalId,
+      effectiveProfessionalId,
+      packageSelections,
+      resolvedStages,
+      isCompletedCreate,
+      initialStatus,
+      initialHistory,
+    };
+  }
 
-      const app = await tx.petAppointment.create({
-        data: {
-          customerId: pet.customerId,
+  private async executeAppointmentCreationInTx(
+    tx: any,
+    userId: string | undefined,
+    plan: Awaited<ReturnType<PetshopService['prepareAppointmentCreation']>>,
+    options?: { updatedCustomerIds?: Set<string>; batchErrorPrefix?: string },
+  ) {
+    const {
+      data,
+      petId,
+      pet,
+      startsAt,
+      endsAt,
+      plannedServices,
+      transport,
+      shouldSaveToCustomer,
+      nextCustomerAddress,
+      nextCustomerReference,
+      professionalId,
+      effectiveProfessionalId,
+      packageSelections,
+      resolvedStages,
+      isCompletedCreate,
+      initialStatus,
+      initialHistory,
+    } = plan;
+    const prefix = options?.batchErrorPrefix ? `${options.batchErrorPrefix} ` : '';
+
+    if (!isCompletedCreate) {
+      if (typeof tx.$queryRaw === 'function') {
+        await tx.$queryRaw`SELECT id FROM pets WHERE id = ${petId} FOR UPDATE`;
+      }
+      const petConflict = await tx.petAppointment.findFirst({
+        where: {
           petId,
-          professionalId: effectiveProfessionalId,
-          startsAt,
-          endsAt,
-          status: initialStatus,
-          checkedInAt: isCompletedCreate ? startsAt : null,
-          readyAt: isCompletedCreate ? endsAt : null,
-          completedAt: isCompletedCreate ? endsAt : null,
-          source: data.source || 'internal',
-          notes: optionalText(data.notes),
-          checkInNotes: serializeAppointmentTransport(transport),
-          customStages: resolvedStages,
-          stageHistory: initialHistory,
+          status: { notIn: ['cancelled', 'no_show'] },
+          startsAt: { lt: endsAt },
+          endsAt: { gt: startsAt },
         },
       });
+      if (petConflict) {
+        throw new ConflictException(`${prefix}Este pet já possui um atendimento nesse horário.`);
+      }
+    }
+    if (effectiveProfessionalId && !isCompletedCreate) {
+      const professional = (await tx.$queryRaw(
+        Prisma.sql`SELECT id FROM operators WHERE id = ${effectiveProfessionalId} AND active = 1 FOR UPDATE`,
+      )) as Array<{ id: string }>;
+      if (!professional.length) throw new BadRequestException(`${prefix}Profissional inválido.`);
+      const conflict = await tx.petAppointment.findFirst({
+        where: {
+          professionalId: effectiveProfessionalId,
+          status: { notIn: ['cancelled', 'no_show'] },
+          startsAt: { lt: endsAt },
+          endsAt: { gt: startsAt },
+        },
+      });
+      if (conflict) throw new ConflictException(`${prefix}Este profissional já possui um atendimento nesse horário.`);
+    }
+    if (
+      shouldSaveToCustomer &&
+      (nextCustomerAddress || nextCustomerReference) &&
+      !options?.updatedCustomerIds?.has(pet.customerId) &&
+      typeof tx?.customer?.update === 'function'
+    ) {
+      await tx.customer.update({
+        where: { id: pet.customerId },
+        data: {
+          ...(nextCustomerAddress ? { address: nextCustomerAddress } : {}),
+          ...(nextCustomerReference ? { reference: nextCustomerReference } : {}),
+        },
+      });
+      options?.updatedCustomerIds?.add(pet.customerId);
+    }
 
-      const insertedServices: any[] = [];
-      for (const planned of plannedServices) {
-        const comboParentId = planned.comboParentIdx !== undefined ? insertedServices[planned.comboParentIdx]?.id : null;
-        const inserted = await tx.petAppointmentService.create({
-          data: {
-            appointmentId: app.id,
-            serviceId: planned.serviceId,
-            nameSnapshot: planned.nameSnapshot,
-            priceSnapshot: planned.priceSnapshot,
-            commissionWeightSnapshot: planned.commissionWeightSnapshot,
-            durationMinutes: planned.durationMinutes,
-            isCombo: planned.isCombo,
-            comboParentId: comboParentId || null,
+    const app = await tx.petAppointment.create({
+      data: {
+        customerId: pet.customerId,
+        petId,
+        professionalId: effectiveProfessionalId,
+        startsAt,
+        endsAt,
+        status: initialStatus,
+        checkedInAt: isCompletedCreate ? startsAt : null,
+        readyAt: isCompletedCreate ? endsAt : null,
+        completedAt: isCompletedCreate ? endsAt : null,
+        source: data.source || 'internal',
+        notes: optionalText(data.notes),
+        checkInNotes: serializeAppointmentTransport(transport),
+        customStages: resolvedStages,
+        stageHistory: initialHistory,
+      },
+    });
+
+    const insertedServices: any[] = [];
+    for (const planned of plannedServices) {
+      const comboParentId = planned.comboParentIdx !== undefined ? insertedServices[planned.comboParentIdx]?.id : null;
+      const inserted = await tx.petAppointmentService.create({
+        data: {
+          appointmentId: app.id,
+          serviceId: planned.serviceId,
+          nameSnapshot: planned.nameSnapshot,
+          priceSnapshot: planned.priceSnapshot,
+          commissionWeightSnapshot: planned.commissionWeightSnapshot,
+          durationMinutes: planned.durationMinutes,
+          isCombo: planned.isCombo,
+          comboParentId: comboParentId || null,
+        },
+      });
+      insertedServices.push(inserted);
+    }
+
+    let reservations: Array<{ customerPackageId: string }> = [];
+    if (Object.keys(packageSelections).length > 0) {
+      reservations = await this.packages.reserveSessionsForAppointmentInTx(tx, {
+        appointmentId: app.id,
+        petId,
+        customerId: pet.customerId,
+        startsAt,
+        packageSelections,
+        actor: { userId, operatorId: data.operatorId, name: data.operatorName },
+      });
+    }
+    if (transport?.coveredByPackage) {
+      await this.packages.assertTransportCoverageForReservationsInTx(tx, reservations, transport.mode);
+    }
+
+    if (isCompletedCreate) {
+      if (Object.keys(packageSelections).length > 0) {
+        await this.packages.consumeReservedSessionsForAppointmentInTx(tx, app.id, {
+          userId,
+          operatorId: data.operatorId,
+          name: data.operatorName,
+        });
+      }
+      const stageOps =
+        data.stageOperators && typeof data.stageOperators === 'object'
+          ? data.stageOperators
+          : professionalId
+            ? { bathing: professionalId, grooming: professionalId, finishing: professionalId }
+            : {};
+      if (Object.keys(stageOps).length > 0) {
+        const execution = await tx.petAppointment.findUnique({
+          where: { id: app.id },
+          include: {
+            pet: { select: { size: true } },
+            services: { include: { service: true, customerPackageItem: true } },
           },
         });
-        insertedServices.push(inserted);
-      }
-
-      let reservations: Array<{ customerPackageId: string }> = [];
-      if (Object.keys(packageSelections).length > 0) {
-        reservations = await this.packages.reserveSessionsForAppointmentInTx(tx, {
-          appointmentId: app.id,
-          petId,
-          customerId: pet.customerId,
-          startsAt,
-          packageSelections,
-          actor: { userId, operatorId: data.operatorId, name: data.operatorName },
-        });
-      }
-      if (transport?.coveredByPackage) {
-        await this.packages.assertTransportCoverageForReservationsInTx(tx, reservations, transport.mode);
-      }
-
-      if (isCompletedCreate) {
-        if (Object.keys(packageSelections).length > 0) {
-          await this.packages.consumeReservedSessionsForAppointmentInTx(tx, app.id, {
-            userId,
-            operatorId: data.operatorId,
-            name: data.operatorName,
-          });
-        }
-        const stageOps =
-          data.stageOperators && typeof data.stageOperators === 'object'
-            ? data.stageOperators
-            : professionalId
-              ? { bathing: professionalId, grooming: professionalId, finishing: professionalId }
-              : {};
-        if (Object.keys(stageOps).length > 0) {
-          const execution = await tx.petAppointment.findUnique({
-            where: { id: app.id },
-            include: {
-              pet: { select: { size: true } },
-              services: { include: { service: true, customerPackageItem: true } },
-            },
-          });
-          if (execution) {
-            for (const [stgKey, opId] of Object.entries(stageOps)) {
-              if (opId && opId !== 'none') {
-                await this.commissions.recordExecution(tx, execution, stgKey, String(opId), startsAt);
-              }
+        if (execution) {
+          for (const [stgKey, opId] of Object.entries(stageOps)) {
+            if (opId && opId !== 'none') {
+              await this.commissions.recordExecution(tx, execution, stgKey, String(opId), startsAt);
             }
           }
         }
       }
+    }
 
-      return tx.petAppointment.findUnique({
-        where: { id: app.id },
-        include: {
-          pet: true,
-          customer: true,
-          professional: { select: { id: true, name: true } },
-          services: {
-            include: {
-              customerPackage: {
-                select: { id: true, planNameSnapshot: true, expiresAt: true, status: true, paymentStatus: true },
-              },
-              customerPackageItem: {
-                select: {
-                  id: true,
-                  unitValueSnapshot: true,
-                  totalQuantity: true,
-                  usedQuantity: true,
-                  reservedQuantity: true,
-                  availableQuantity: true,
-                },
+    return tx.petAppointment.findUnique({
+      where: { id: app.id },
+      include: {
+        pet: true,
+        customer: true,
+        professional: { select: { id: true, name: true } },
+        services: {
+          include: {
+            customerPackage: {
+              select: { id: true, planNameSnapshot: true, expiresAt: true, status: true, paymentStatus: true },
+            },
+            customerPackageItem: {
+              select: {
+                id: true,
+                unitValueSnapshot: true,
+                totalQuantity: true,
+                usedQuantity: true,
+                reservedQuantity: true,
+                availableQuantity: true,
               },
             },
           },
         },
-      });
+      },
     });
+  }
+
+  async createAppointment(data: any) {
+    const prisma = await this.prisma();
+    const { userId } = this.tenantContext.get();
+    const operatorName = await this.resolveUserDisplayName(prisma, userId);
+    const plan = await this.prepareAppointmentCreation(prisma, userId, operatorName, data);
+
+    const created = await prisma.$transaction(tx =>
+      this.executeAppointmentCreationInTx(tx, userId, plan),
+    );
 
     if (created && created.status === 'scheduled') {
       this.whatsapp.enqueueAppointmentEvent('APPOINTMENT_CONFIRMED', created.id).catch(() => {});
@@ -2680,8 +2742,69 @@ export class PetshopService {
 
     return {
       ...created,
-      transport,
-      resolvedStages,
+      transport: plan.transport,
+      resolvedStages: plan.resolvedStages,
+    };
+  }
+
+  async createAppointmentsBatch(body: any) {
+    const rawItems = Array.isArray(body?.items) ? body.items : null;
+    if (!rawItems || rawItems.length === 0) {
+      throw new BadRequestException('Informe pelo menos um agendamento para criar.');
+    }
+    if (rawItems.length > 20) {
+      throw new BadRequestException('Limite máximo de 20 agendamentos por lote.');
+    }
+
+    const prisma = await this.prisma();
+    const { userId } = this.tenantContext.get();
+    const operatorName = await this.resolveUserDisplayName(prisma, userId);
+
+    const plans: Array<Awaited<ReturnType<PetshopService['prepareAppointmentCreation']>>> = [];
+    for (const [index, item] of rawItems.entries()) {
+      plans.push(
+        await this.prepareAppointmentCreation(prisma, userId, operatorName, item, `Agendamento ${index + 1}`),
+      );
+    }
+
+    const createdList: any[] = await prisma.$transaction(async tx => {
+      // Locks determinísticos por petId/operatorId reduzem risco de deadlock entre múltiplos pets concorrentes
+      const sortedPetIds = [...new Set(plans.map(p => p.petId))].sort();
+      const sortedProfIds = [...new Set(plans.map(p => p.effectiveProfessionalId).filter((id): id is string => Boolean(id)))].sort();
+      if (typeof tx.$queryRaw === 'function') {
+        for (const pid of sortedPetIds) {
+          await tx.$queryRaw`SELECT id FROM pets WHERE id = ${pid} FOR UPDATE`;
+        }
+        for (const profId of sortedProfIds) {
+          await tx.$queryRaw(Prisma.sql`SELECT id FROM operators WHERE id = ${profId} AND active = 1 FOR UPDATE`);
+        }
+      }
+
+      const updatedCustomerIds = new Set<string>();
+      const rows: any[] = [];
+      for (const plan of plans) {
+        const created = await this.executeAppointmentCreationInTx(tx, userId, plan, {
+          updatedCustomerIds,
+          batchErrorPrefix: `[${plan.pet.name}]`,
+        });
+        rows.push({
+          ...created,
+          transport: plan.transport,
+          resolvedStages: plan.resolvedStages,
+        });
+      }
+      return rows;
+    });
+
+    for (const created of createdList) {
+      if (created && created.status === 'scheduled') {
+        this.whatsapp.enqueueAppointmentEvent('APPOINTMENT_CONFIRMED', created.id).catch(() => {});
+      }
+    }
+
+    return {
+      count: createdList.length,
+      appointments: createdList,
     };
   }
 

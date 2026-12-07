@@ -16,6 +16,8 @@ describe('Pet Shop operational authorization', () => {
     await expect(guard.canActivate(context(path))).rejects.toThrow('restrito');
   });
   it('permits stage updates but not forced checkout or service editing', async () => {
+    expect(await guard.canActivate(context('appointments', 'POST'))).toBe(true);
+    expect(await guard.canActivate(context('appointments/batch', 'POST'))).toBe(true);
     expect(await guard.canActivate(context('appointments/a/status', 'PATCH'))).toBe(true);
     expect(await guard.canActivate(context('appointments/a/checkout', 'POST'))).toBe(true);
     expect(await guard.canActivate(context('appointments/a/receive', 'POST'))).toBe(true);

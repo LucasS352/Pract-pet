@@ -107,6 +107,16 @@ import {
 } from './ui';
 import { PhotoUploadField } from './PhotoUploadField';
 import { TaxiDogWidget } from './TaxiDogWidget';
+import { MultiPetBookingSection } from './MultiPetBookingSection';
+import {
+  detectProfessionalConflicts,
+  pickFirstAvailablePackageForService,
+  reconcileMultiPetPackageSelections,
+  resolveMultiPetTransport,
+  type MultiPetDraft,
+  type MultiPetTransportConfig,
+  type TaxiSplitMode,
+} from './multi-pet-booking';
 import {
   extractCustomerTaxiAddress,
   packageTransportCovers,
@@ -577,16 +587,44 @@ export default function PetshopAgendaPage() {
   const [packagesRequest, retryPackages] = useState(0);
   const coveredServiceIds = useMemo(() => new Set(availablePackages.flatMap(pkg => pkg.items.filter(item => Number(item.availableQuantity) > 0).map(item => item.serviceId))), [availablePackages]);
   const [packageSelections, setPackageSelections] = useState<Record<string, string>>({});
+  const [selectedPetIds, setSelectedPetIds] = useState<string[]>([]);
+  const [petDrafts, setPetDrafts] = useState<MultiPetDraft[]>([]);
+  const [multiPackagesByPet, setMultiPackagesByPet] = useState<Record<string, CustomerPetPackage[]>>({});
+  const [loadingMultiPackagesByPet, setLoadingMultiPackagesByPet] = useState<Record<string, boolean>>({});
+  const [multiPackagesErrorByPet, setMultiPackagesErrorByPet] = useState<Record<string, boolean>>({});
+  const [taxiSplitMode, setTaxiSplitMode] = useState<TaxiSplitMode>('single_fee');
+  const [taxiChargePetId, setTaxiChargePetId] = useState<string>('');
+  const [pendingChargeQueue, setPendingChargeQueue] = useState<Appointment[]>([]);
+  const paymentSucceededRef = useRef(false);
+  const isMultiPetMode = selectedPetIds.length >= 2;
+  const selectedBookingPets = useMemo(
+    () => selectedPetIds.map(id => pets.find(p => p.id === id)).filter((p): p is Pet => Boolean(p)),
+    [selectedPetIds, pets],
+  );
+  const multiPackageLookupKey = useMemo(
+    () => (isMultiPetMode ? petDrafts.map(d => `${d.petId}@${d.startsAt.slice(0, 10)}`).join('|') : ''),
+    [isMultiPetMode, petDrafts],
+  );
   const selectedTransportPackages = useMemo(() => availablePackages.filter(pkg =>
     pkg.transport?.enabled && form.serviceIds.some(serviceId => packageSelections[serviceId] === pkg.id),
   ), [availablePackages, form.serviceIds, packageSelections]);
+
+  const resetMultiPetState = () => {
+    setSelectedPetIds([]);
+    setPetDrafts([]);
+    setMultiPackagesByPet({});
+    setLoadingMultiPackagesByPet({});
+    setMultiPackagesErrorByPet({});
+    setTaxiSplitMode('single_fee');
+    setTaxiChargePetId('');
+  };
 
   // A troca de pet/data invalida a consulta anterior e sua cobertura.
   useEffect(() => {
     setAvailablePackages([]);
     setPackageSelections({});
     setPackagesError(false);
-    if (!openNew || !form.petId) { setLoadingPackages(false); return; }
+    if (!openNew || !form.petId || isMultiPetMode) { setLoadingPackages(false); return; }
     const controller = new AbortController();
     setLoadingPackages(true);
     const date = new Date(form.startsAt);
@@ -606,10 +644,10 @@ export default function PetshopAgendaPage() {
       .catch(() => { if (!controller.signal.aborted) setPackagesError(true); })
       .finally(() => { if (!controller.signal.aborted) setLoadingPackages(false); });
     return () => controller.abort();
-  }, [openNew, form.petId, form.startsAt, packagesRequest]);
+  }, [openNew, form.petId, form.startsAt, packagesRequest, isMultiPetMode]);
 
   useEffect(() => {
-    if (!openNew) return;
+    if (!openNew || isMultiPetMode) return;
     const first = selectedTransportPackages[0]?.transport;
     setForm(prev => {
       if (!first) {
@@ -632,7 +670,96 @@ export default function PetshopAgendaPage() {
         transportNotes: prev.transportNotes || first.notes || '',
       };
     });
-  }, [openNew, selectedTransportPackages, form.transportMode, taxiDefaultFee]);
+  }, [openNew, isMultiPetMode, selectedTransportPackages, form.transportMode, taxiDefaultFee]);
+
+  useEffect(() => {
+    if (!openNew || !isMultiPetMode || !petDrafts.length) return;
+    const controller = new AbortController();
+    const loadingMap: Record<string, boolean> = {};
+    const errorMap: Record<string, boolean> = {};
+    for (const draft of petDrafts) {
+      loadingMap[draft.petId] = true;
+      errorMap[draft.petId] = false;
+    }
+    setLoadingMultiPackagesByPet(loadingMap);
+    setMultiPackagesErrorByPet(errorMap);
+
+    Promise.all(
+      petDrafts.map(async draft => {
+        const d = new Date(draft.startsAt || form.startsAt);
+        const dateParam = Number.isFinite(d.getTime()) ? d.toISOString() : undefined;
+        try {
+          const { data } = await api.get(`/petshop/packages/available/${draft.petId}`, {
+            params: { date: dateParam },
+            signal: controller.signal,
+          });
+          const pkgs: CustomerPetPackage[] = (Array.isArray(data) ? data : []).filter(
+            (pkg: CustomerPetPackage) =>
+              pkg.status === 'active' &&
+              pkg.paymentStatus === 'paid' &&
+              pkg.items?.some(item => Number(item.availableQuantity) > 0),
+          );
+          return { petId: draft.petId, pkgs, failed: false };
+        } catch {
+          return { petId: draft.petId, pkgs: [] as CustomerPetPackage[], failed: !controller.signal.aborted };
+        }
+      }),
+    ).then(results => {
+      if (controller.signal.aborted) return;
+      const nextPackagesByPet: Record<string, CustomerPetPackage[]> = {};
+      const nextLoading: Record<string, boolean> = {};
+      const nextError: Record<string, boolean> = {};
+      for (const r of results) {
+        nextPackagesByPet[r.petId] = r.pkgs;
+        nextLoading[r.petId] = false;
+        nextError[r.petId] = r.failed;
+      }
+      setMultiPackagesByPet(nextPackagesByPet);
+      setLoadingMultiPackagesByPet(nextLoading);
+      setMultiPackagesErrorByPet(nextError);
+
+      setPetDrafts(prev => {
+        const cleaned = reconcileMultiPetPackageSelections(prev, nextPackagesByPet);
+        const autoFilled = cleaned.map(draft => {
+          const nextSel = { ...draft.packageSelections };
+          for (const svcId of draft.serviceIds) {
+            if (!nextSel[svcId]) {
+              const pkgId = pickFirstAvailablePackageForService(cleaned, nextPackagesByPet, draft.petId, svcId);
+              if (pkgId) nextSel[svcId] = pkgId;
+            }
+          }
+          return { ...draft, packageSelections: nextSel };
+        });
+        return reconcileMultiPetPackageSelections(autoFilled, nextPackagesByPet);
+      });
+    });
+
+    return () => controller.abort();
+  }, [openNew, isMultiPetMode, multiPackageLookupKey, packagesRequest]);
+
+  useEffect(() => {
+    if (!openNew || !isMultiPetMode || transportEdited.current) return;
+    const selectedTransportPkg = petDrafts
+      .flatMap(draft =>
+        (multiPackagesByPet[draft.petId] || []).filter(
+          pkg => pkg.transport?.enabled && draft.serviceIds.some(svcId => draft.packageSelections[svcId] === pkg.id),
+        ),
+      )
+      .find(Boolean);
+    const first = selectedTransportPkg?.transport;
+    if (!first) return;
+    const mode = packageTransportUiMode(first.mode);
+    const parsed = parseAddressParts(first.address);
+    setForm(prev => ({
+      ...prev,
+      transportEnabled: true,
+      transportMode: mode as typeof prev.transportMode,
+      customerStreet: prev.customerStreet || first.street || parsed.street || '',
+      customerNeighborhood: prev.customerNeighborhood || first.neighborhood || parsed.neighborhood || '',
+      customerReference: prev.customerReference || first.reference || '',
+      transportNotes: prev.transportNotes || first.notes || '',
+    }));
+  }, [openNew, isMultiPetMode, petDrafts, multiPackagesByPet]);
 
   // Cálculo da semana ativa
   const monday = useMemo(() => getMonday(anchorDate), [anchorDate]);
@@ -730,6 +857,7 @@ export default function PetshopAgendaPage() {
     setBookingPetsError(false);
     setAvailablePackages([]);
     setPackageSelections({});
+    resetMultiPetState();
     setForm(current => ({
       ...current,
       petId: '',
@@ -751,23 +879,179 @@ export default function PetshopAgendaPage() {
     }
   };
 
-  const selectBookingPet = (pet: Pet) => {
+  const toggleBookingPet = (pet: Pet) => {
     if (pet.customerId !== selectedTutor?.id) return;
-    transportEdited.current = false;
-    const addressFields = extractCustomerTaxiAddress(pet.customer);
-    setAvailablePackages([]);
-    setPackageSelections({});
-    setForm(current => ({
-      ...current,
-      petId: pet.id,
-      serviceIds: [],
-      transportEnabled: false,
-      transportMode: 'both',
-      transportFee: taxiDefaultFee,
-      transportCoveredByPackage: false,
-      ...addressFields,
-      transportNotes: '',
-    }));
+    const alreadySelected = selectedPetIds.includes(pet.id);
+    const addressFields = extractCustomerTaxiAddress(pet.customer || selectedTutor);
+
+    if (!alreadySelected && selectedPetIds.length === 0) {
+      transportEdited.current = false;
+      setAvailablePackages([]);
+      setPackageSelections({});
+      setSelectedPetIds([pet.id]);
+      setPetDrafts([]);
+      setForm(current => ({
+        ...current,
+        petId: pet.id,
+        serviceIds: [],
+        transportEnabled: false,
+        transportMode: 'both',
+        transportFee: taxiDefaultFee,
+        transportCoveredByPackage: false,
+        ...addressFields,
+        transportNotes: '',
+      }));
+      return;
+    }
+
+    if (alreadySelected && selectedPetIds.length === 1) {
+      setSelectedPetIds([]);
+      setPetDrafts([]);
+      setAvailablePackages([]);
+      setPackageSelections({});
+      setForm(current => ({
+        ...current,
+        petId: '',
+        serviceIds: [],
+      }));
+      return;
+    }
+
+    if (!alreadySelected && selectedPetIds.length === 1) {
+      const firstId = selectedPetIds[0];
+      const firstDraft: MultiPetDraft = {
+        petId: firstId,
+        startsAt: form.startsAt,
+        startsAtCustomized: false,
+        professionalId: form.professionalId,
+        professionalCustomized: false,
+        serviceIds: [...form.serviceIds],
+        packageSelections: { ...packageSelections },
+        notes: form.notes,
+        taxiIncluded: true,
+        taxiFee: form.transportFee || taxiDefaultFee,
+      };
+      const secondDraft: MultiPetDraft = {
+        petId: pet.id,
+        startsAt: form.startsAt,
+        startsAtCustomized: false,
+        professionalId: form.professionalId,
+        professionalCustomized: false,
+        serviceIds: [],
+        packageSelections: {},
+        notes: '',
+        taxiIncluded: true,
+        taxiFee: '0',
+      };
+      setMultiPackagesByPet(prev => ({ ...prev, [firstId]: availablePackages }));
+      setTaxiSplitMode('single_fee');
+      setTaxiChargePetId(firstId);
+      setSelectedPetIds([firstId, pet.id]);
+      setPetDrafts([firstDraft, secondDraft]);
+      setForm(current => ({
+        ...current,
+        customerStreet: current.customerStreet || addressFields.customerStreet,
+        customerNeighborhood: current.customerNeighborhood || addressFields.customerNeighborhood,
+        customerReference: current.customerReference || addressFields.customerReference,
+        saveAddressToCustomer: current.saveAddressToCustomer && addressFields.saveAddressToCustomer,
+      }));
+      return;
+    }
+
+    if (!alreadySelected && selectedPetIds.length >= 2) {
+      setSelectedPetIds(prev => [...prev, pet.id]);
+      setPetDrafts(prev => [
+        ...prev,
+        {
+          petId: pet.id,
+          startsAt: form.startsAt,
+          startsAtCustomized: false,
+          professionalId: form.professionalId,
+          professionalCustomized: false,
+          serviceIds: [],
+          packageSelections: {},
+          notes: '',
+          taxiIncluded: true,
+          taxiFee: '0',
+        },
+      ]);
+      return;
+    }
+
+    if (alreadySelected && selectedPetIds.length >= 2) {
+      const nextIds = selectedPetIds.filter(id => id !== pet.id);
+      const remainingDrafts = petDrafts.filter(d => d.petId !== pet.id);
+      if (nextIds.length === 1 && remainingDrafts[0]) {
+        const rem = remainingDrafts[0];
+        const remPackages = multiPackagesByPet[rem.petId] || [];
+        setSelectedPetIds(nextIds);
+        setPetDrafts([]);
+        setAvailablePackages(remPackages);
+        setPackageSelections(rem.packageSelections);
+        setForm(current => ({
+          ...current,
+          petId: rem.petId,
+          startsAt: rem.startsAt || current.startsAt,
+          professionalId: rem.professionalId,
+          serviceIds: rem.serviceIds,
+          notes: rem.notes,
+          transportEnabled: rem.taxiIncluded ? current.transportEnabled : false,
+          transportFee: taxiSplitMode === 'per_pet' ? rem.taxiFee : current.transportFee,
+        }));
+      } else {
+        setSelectedPetIds(nextIds);
+        setPetDrafts(remainingDrafts);
+        if (taxiChargePetId === pet.id) setTaxiChargePetId(nextIds[0] || '');
+      }
+    }
+  };
+
+  const selectAllBookingPets = () => {
+    if (pets.length < 2) return;
+    if (selectedPetIds.length === pets.length) {
+      resetMultiPetState();
+      setAvailablePackages([]);
+      setPackageSelections({});
+      setForm(current => ({ ...current, petId: '', serviceIds: [] }));
+      return;
+    }
+    const existingByPet = new Map(petDrafts.map(d => [d.petId, d]));
+    const firstSelectedId = selectedPetIds[0];
+    if (firstSelectedId && !existingByPet.has(firstSelectedId)) {
+      existingByPet.set(firstSelectedId, {
+        petId: firstSelectedId,
+        startsAt: form.startsAt,
+        startsAtCustomized: false,
+        professionalId: form.professionalId,
+        professionalCustomized: false,
+        serviceIds: [...form.serviceIds],
+        packageSelections: { ...packageSelections },
+        notes: form.notes,
+        taxiIncluded: true,
+        taxiFee: form.transportFee || taxiDefaultFee,
+      });
+      setMultiPackagesByPet(prev => ({ ...prev, [firstSelectedId]: availablePackages }));
+    }
+    const allIds = pets.map(p => p.id);
+    const nextDrafts = allIds.map((pid, idx) =>
+      existingByPet.get(pid) || {
+        petId: pid,
+        startsAt: form.startsAt,
+        startsAtCustomized: false,
+        professionalId: form.professionalId,
+        professionalCustomized: false,
+        serviceIds: [],
+        packageSelections: {},
+        notes: '',
+        taxiIncluded: true,
+        taxiFee: idx === 0 ? (form.transportFee || taxiDefaultFee) : '0',
+      },
+    );
+    setSelectedPetIds(allIds);
+    setPetDrafts(nextDrafts);
+    setTaxiSplitMode('single_fee');
+    setTaxiChargePetId(curr => (curr && allIds.includes(curr) ? curr : allIds[0]));
+    setForm(current => ({ ...current, petId: allIds[0] }));
   };
 
   // Carregar atendimentos do período
@@ -865,6 +1149,8 @@ export default function PetshopAgendaPage() {
         transportNotes: '',
         saveAddressToCustomer: !hasAddr,
       });
+      setSelectedPetIds(pid ? [pid] : []);
+      setPetDrafts([]);
       setOpenNew(true);
       setSearchParams({}, { replace: true });
     }
@@ -998,10 +1284,12 @@ export default function PetshopAgendaPage() {
     transportEdited.current = false;
     setSelectedTutor(null);
     setChargeNow(false);
+    setPendingChargeQueue([]);
     setTutorQuery('');
     setPets([]);
     setLoadingBookingPets(false);
     setBookingPetsError(false);
+    resetMultiPetState();
     const dStr = formatISOYMD(day);
     setForm({
       petId: '',
@@ -1022,14 +1310,179 @@ export default function PetshopAgendaPage() {
     setOpenNew(true);
   };
 
+  const resetFormAfterBooking = () => {
+    setOpenNew(false);
+    setChargeNow(false);
+    transportEdited.current = false;
+    resetMultiPetState();
+    setForm({
+      petId: '',
+      startsAt: '',
+      professionalId: '',
+      serviceIds: [],
+      notes: '',
+      transportEnabled: false,
+      transportMode: 'both',
+      transportFee: taxiDefaultFee,
+      transportCoveredByPackage: false,
+      customerStreet: '',
+      customerNeighborhood: '',
+      customerReference: '',
+      transportNotes: '',
+      saveAddressToCustomer: true,
+    });
+    setPackageSelections({});
+  };
+
+  const startChargeQueue = async (appointmentsToCharge: Appointment[]) => {
+    const queue = [...appointmentsToCharge];
+    while (queue.length > 0) {
+      const next = queue.shift()!;
+      const openedModal = await handleChargeAppointment(next, true);
+      if (openedModal) {
+        setPendingChargeQueue(queue);
+        return;
+      }
+    }
+    setPendingChargeQueue([]);
+  };
+
   // Submissão do novo agendamento
   const submitNew = async (event: FormEvent) => {
     event.preventDefault();
-    if (!form.serviceIds.length || loadingPackages || packagesError) { toast.error('Selecione os serviços e aguarde a consulta dos pacotes.'); return; }
-
     const street = form.customerStreet.trim();
     const neighborhood = form.customerNeighborhood.trim();
     const fullAddress = [street, neighborhood].filter(Boolean).join(' - ');
+
+    if (isMultiPetMode) {
+      const orderedDrafts = selectedPetIds
+        .map(id => petDrafts.find(d => d.petId === id))
+        .filter((d): d is MultiPetDraft => Boolean(d));
+      if (orderedDrafts.length < 2) {
+        toast.error('Selecione os pets e configure os serviços antes de confirmar.');
+        return;
+      }
+      const anyLoadingPkg = orderedDrafts.some(d => loadingMultiPackagesByPet[d.petId]);
+      const anyErrorPkg = orderedDrafts.some(d => multiPackagesErrorByPet[d.petId]);
+      if (anyLoadingPkg || anyErrorPkg) {
+        toast.error('Aguarde a consulta dos pacotes de todos os pets selecionados.');
+        return;
+      }
+      for (const draft of orderedDrafts) {
+        const petObj = selectedBookingPets.find(p => p.id === draft.petId);
+        const petLabel = petObj?.name || 'pet selecionado';
+        if (!draft.startsAt) {
+          toast.error(`Informe data e hora para ${petLabel}.`);
+          return;
+        }
+        if (!draft.serviceIds.length) {
+          toast.error(`Selecione pelo menos um serviço para ${petLabel}.`);
+          return;
+        }
+      }
+
+      const conflicts = detectProfessionalConflicts(
+        orderedDrafts,
+        selectedBookingPets,
+        services,
+        (svc, pet) => getEffectiveServicePrice(svc, pet).duration,
+      );
+      if (conflicts.length > 0) {
+        const pair = conflicts[0].petNames.join(' e ');
+        toast.error(
+          `Conflito de profissional entre ${pair} no mesmo horário. Ajuste o horário de um dos pets ou selecione "Definir depois".`,
+        );
+        return;
+      }
+
+      const reconciledDrafts = reconcileMultiPetPackageSelections(orderedDrafts, multiPackagesByPet);
+      const anyTaxiIncluded = form.transportEnabled && reconciledDrafts.some(d => d.taxiIncluded);
+      if (anyTaxiIncluded && !street) {
+        toast.error('Informe a rua e número do cliente para o transporte (Táxi Dog).');
+        return;
+      }
+      if (anyTaxiIncluded && !neighborhood) {
+        toast.error('Informe o bairro do cliente para o transporte (Táxi Dog).');
+        return;
+      }
+
+      const transportConfig: MultiPetTransportConfig = {
+        enabled: form.transportEnabled,
+        mode: form.transportMode,
+        singleFee: form.transportFee,
+        splitMode: taxiSplitMode,
+        chargePetId: taxiChargePetId,
+        street,
+        neighborhood,
+        reference: form.customerReference,
+        notes: form.transportNotes,
+      };
+      const { results: resolvedTransport } = resolveMultiPetTransport(
+        reconciledDrafts,
+        selectedBookingPets,
+        multiPackagesByPet,
+        transportConfig,
+      );
+
+      setSaving(true);
+      try {
+        const batchItems = reconciledDrafts.map((draft, idx) => {
+          const activeSelections: Record<string, string> = {};
+          for (const svcId of draft.serviceIds) {
+            if (draft.packageSelections[svcId]) {
+              activeSelections[svcId] = draft.packageSelections[svcId];
+            }
+          }
+          const taxiPayload = resolvedTransport[idx]?.payload;
+          return {
+            petId: draft.petId,
+            startsAt: new Date(draft.startsAt).toISOString(),
+            professionalId: draft.professionalId || undefined,
+            serviceIds: draft.serviceIds,
+            notes: draft.notes,
+            packageSelections: Object.keys(activeSelections).length > 0 ? activeSelections : undefined,
+            saveAddressToCustomer: form.saveAddressToCustomer,
+            customerAddress: fullAddress || undefined,
+            customerReference: form.customerReference.trim() || undefined,
+            transport: taxiPayload,
+          };
+        });
+
+        const { data: batchRes } = await api.post<{ count: number; appointments: Appointment[] }>(
+          '/petshop/appointments/batch',
+          { items: batchItems },
+        );
+
+        if (form.saveAddressToCustomer && fullAddress) {
+          const selectedSet = new Set(selectedPetIds);
+          setPets(curr =>
+            curr.map(p =>
+              selectedSet.has(p.id) && p.customer
+                ? { ...p, customer: { ...p.customer, address: fullAddress, reference: form.customerReference.trim() } }
+                : p,
+            ),
+          );
+        }
+
+        const createdList = Array.isArray(batchRes?.appointments) ? batchRes.appointments : [];
+        toast.success(`${batchRes?.count || batchItems.length} agendamentos criados com sucesso!`, {
+          description: selectedBookingPets.map(p => p.name).join(' · '),
+        });
+        const shouldCharge = chargeNow;
+        resetFormAfterBooking();
+        loadAppointments(false);
+        if (shouldCharge && createdList.length > 0) {
+          void startChargeQueue(createdList);
+        }
+      } catch (error: any) {
+        toast.error(error.response?.data?.message || 'Erro ao criar agendamentos em lote.');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
+    if (!form.serviceIds.length || loadingPackages || packagesError) { toast.error('Selecione os serviços e aguarde a consulta dos pacotes.'); return; }
 
     if (form.transportEnabled && !street) {
       toast.error('Informe a rua e número do cliente para o transporte (Táxi Dog).');
@@ -1082,27 +1535,9 @@ export default function PetshopAgendaPage() {
         );
       }
       toast.success('Agendamento criado com sucesso!');
-      setOpenNew(false);
-      if (chargeNow && created) void handleChargeAppointment(created, true);
-      setChargeNow(false);
-      transportEdited.current = false;
-      setForm({
-        petId: '',
-        startsAt: '',
-        professionalId: '',
-        serviceIds: [],
-        notes: '',
-        transportEnabled: false,
-        transportMode: 'both',
-        transportFee: taxiDefaultFee,
-        transportCoveredByPackage: false,
-        customerStreet: '',
-        customerNeighborhood: '',
-        customerReference: '',
-        transportNotes: '',
-        saveAddressToCustomer: true,
-      });
-      setPackageSelections({});
+      const shouldCharge = chargeNow;
+      resetFormAfterBooking();
+      if (shouldCharge && created) void handleChargeAppointment(created, true);
       loadAppointments(false);
     } catch (error: any) {
       toast.error(error.response?.data?.message || 'Erro ao criar agendamento.');
@@ -1262,12 +1697,12 @@ export default function PetshopAgendaPage() {
   };
 
   // Cobrar Atendimento (Valida caixa aberto e carrega no PDV)
-  const handleChargeAppointment = async (item: Appointment, prepay = false, addonOnly = false) => {
+  const handleChargeAppointment = async (item: Appointment, prepay = false, addonOnly = false): Promise<boolean> => {
     if (item.status === 'delivered' && amountToCharge(item) <= 0) {
       toast.info('Atendimento já foi cobrado e concluído!', {
         description: `O atendimento de ${item.pet?.name} já foi finalizado. Não é permitida cobrança em duplicidade.`,
       });
-      return;
+      return false;
     }
     setChargingId(item.id);
     try {
@@ -1281,14 +1716,14 @@ export default function PetshopAgendaPage() {
 
       // Se TODOS os serviços do agendamento são cobertos por pacote e não há taxa avulsa de transporte:
       if (billableServices.length === 0 && hasCoveredServices && transportExtra === 0) {
-        if (prepay || addonOnly) { toast.info('Este agendamento já está coberto pelo pacote; não há valor avulso para cobrar agora.'); return; }
+        if (prepay || addonOnly) { toast.info('Este agendamento já está coberto pelo pacote; não há valor avulso para cobrar agora.'); return false; }
         const { data: completed } = await api.patch(`/petshop/appointments/${item.id}/status`, { status: 'delivered' });
         setItems(curr => curr.map(row => row.id === item.id ? completed : row));
         setSelectedAppointment(completed);
         toast.success('Atendimento concluído via pacote!', {
           description: `Sessão abatida do pacote de ${item.pet?.name}. Nenhum valor avulso adicional a cobrar.`,
         });
-        return;
+        return false;
       }
 
       const { data: comanda } = await api.post(`/petshop/appointments/${item.id}/checkout`, { prepay, addonOnly });
@@ -1299,17 +1734,19 @@ export default function PetshopAgendaPage() {
           loadAppointments(false);
           toast.success('Entrega concluída. Pagamento antecipado já registrado.');
         }
-        return;
+        return false;
       }
       if (!comanda || Number(comanda.total) <= 0) {
         toast.error('Não foi encontrado valor avulso para este atendimento.');
-        return;
+        return false;
       }
       setSelectedAppointment(null);
       setPaymentItem({ appointment: item, total: Number(comanda.total), prepay, addonOnly });
       setPaymentMethod('pix');
+      return true;
     } catch (err: any) {
       toast.error(err.response?.data?.message || 'Erro ao preparar cobrança no caixa.');
+      return false;
     } finally {
       setChargingId('');
     }
@@ -5171,9 +5608,18 @@ export default function PetshopAgendaPage() {
         </Modal>
       )}
 
-      {paymentItem && <PaymentModal isOpen onClose={() => setPaymentItem(null)} isOnline={navigator.onLine} tenantConfig={tenant}
-        petshopReceipt={{ customer: paymentItem.appointment.customer.name, total: paymentItem.total, submit: async (payments, discount) => { const { data } = await api.post(`/petshop/appointments/${paymentItem.appointment.id}/receive`, { payments, prepay: paymentItem.prepay, addonOnly: paymentItem.addonOnly, ...(discount ? { discount: discount.amount, discountPin: discount.pin } : {}) }); return data; } }}
-        onSuccess={() => { setSelectedAppointment(null); loadAppointments(false); toast.success('Pagamento registrado.'); }} />}
+      {paymentItem && <PaymentModal key={paymentItem.appointment.id} isOpen onClose={() => {
+        const wasPaid = paymentSucceededRef.current;
+        paymentSucceededRef.current = false;
+        setPaymentItem(null);
+        if (wasPaid && pendingChargeQueue.length > 0) {
+          void startChargeQueue(pendingChargeQueue);
+        } else {
+          setPendingChargeQueue([]);
+        }
+      }} isOnline={navigator.onLine} tenantConfig={tenant}
+        petshopReceipt={{ customer: `${paymentItem.appointment.customer.name}${paymentItem.appointment.pet?.name ? ` · ${paymentItem.appointment.pet.name}` : ''}`, total: paymentItem.total, submit: async (payments, discount) => { const { data } = await api.post(`/petshop/appointments/${paymentItem.appointment.id}/receive`, { payments, prepay: paymentItem.prepay, addonOnly: paymentItem.addonOnly, ...(discount ? { discount: discount.amount, discountPin: discount.pin } : {}) }); return data; } }}
+        onSuccess={() => { paymentSucceededRef.current = true; setSelectedAppointment(null); loadAppointments(false); toast.success('Pagamento registrado.'); }} />}
 
       {stageAssignment && (
         <Modal
@@ -5318,6 +5764,8 @@ export default function PetshopAgendaPage() {
           setSelectedTutor(selection.selectedTutor);
           setAvailablePackages([]);
           setPackageSelections({});
+          resetMultiPetState();
+          if (selection.petId) setSelectedPetIds([selection.petId]);
           setForm(current => ({
             ...current,
             petId: selection.petId,
@@ -5380,6 +5828,7 @@ export default function PetshopAgendaPage() {
                     setBookingPetsError(false);
                     setAvailablePackages([]);
                     setPackageSelections({});
+                    resetMultiPetState();
                     setForm(current => ({
                       ...current,
                       petId: '',
@@ -5461,29 +5910,204 @@ export default function PetshopAgendaPage() {
             </section>}
 
             {selectedTutor && <section aria-label="Seleção de pet" className="rounded-2xl border border-zinc-200 bg-white p-4 shadow-xs">
-              <div className="mb-3 flex items-center gap-2.5">
-                <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-[#0d6e5a] text-xs font-bold text-white">2</span>
-                <div>
-                  <h3 className="text-sm font-bold text-zinc-900">Escolha o pet</h3>
-                  <p className="text-xs text-zinc-500">Pets de {selectedTutor.name}</p>
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5">
+                  <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-[#0d6e5a] text-xs font-bold text-white">2</span>
+                  <div>
+                    <h3 className="text-sm font-bold text-zinc-900">{pets.length >= 2 ? 'Escolha o(s) pet(s)' : 'Escolha o pet'}</h3>
+                    <p className="text-xs text-zinc-500">
+                      Pets de {selectedTutor.name}
+                      {pets.length >= 2 ? ' · Marque 1 ou mais pets para criar 1 agendamento para cada' : ''}
+                    </p>
+                  </div>
                 </div>
+                {!loadingBookingPets && !bookingPetsError && pets.length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={selectAllBookingPets}
+                    className={`cursor-pointer rounded-xl border px-3 py-1.5 text-xs font-bold transition ${
+                      selectedPetIds.length === pets.length
+                        ? 'border-zinc-300 bg-zinc-100 text-zinc-700 hover:bg-zinc-200'
+                        : 'border-teal-300 bg-teal-50 text-[#0d6e5a] hover:bg-teal-100'
+                    }`}
+                  >
+                    {selectedPetIds.length === pets.length ? 'Limpar seleção' : `Selecionar todos (${pets.length})`}
+                  </button>
+                )}
               </div>
               {loadingBookingPets && <p role="status" className="flex items-center gap-2 py-3 text-sm text-zinc-600"><Loader2 size={16} className="animate-spin" aria-hidden="true" />Carregando pets…</p>}
               {!loadingBookingPets && bookingPetsError && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-rose-50 p-3 text-sm text-rose-800"><span>Não foi possível carregar os pets.</span><button type="button" className="min-h-11 font-semibold underline" onClick={() => void chooseTutor(selectedTutor)}>Tentar novamente</button></div>}
               {!loadingBookingPets && !bookingPetsError && pets.length === 0 && <p className="rounded-xl bg-zinc-50 p-3 text-sm text-zinc-600">Nenhum pet ativo encontrado para este tutor. Use “Cadastrar tutor e pet” acima para adicionar um pet.</p>}
               {!loadingBookingPets && !bookingPetsError && pets.length > 0 && <div className="grid gap-2 sm:grid-cols-2">
                 {pets.map(pet => {
-                  const selected = form.petId === pet.id;
-                  return <button key={pet.id} type="button" aria-pressed={selected} onClick={() => selectBookingPet(pet)} className={`flex min-h-16 w-full items-center gap-3 rounded-xl border px-3 py-2.5 text-left transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0d6e5a] ${selected ? 'border-[#0d6e5a] bg-emerald-50 ring-1 ring-[#0d6e5a]' : 'border-zinc-200 bg-white hover:border-emerald-300 hover:bg-emerald-50/50'}`}>
+                  const selectedIdx = selectedPetIds.indexOf(pet.id);
+                  const selected = selectedIdx !== -1;
+                  return <button key={pet.id} type="button" aria-pressed={selected} onClick={() => toggleBookingPet(pet)} className={`flex min-h-16 w-full items-center gap-3 rounded-xl border px-3 py-2.5 text-left transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0d6e5a] ${selected ? 'border-[#0d6e5a] bg-emerald-50 ring-1 ring-[#0d6e5a]' : 'border-zinc-200 bg-white hover:border-emerald-300 hover:bg-emerald-50/50'}`}>
                     <PetAvatar pet={pet} size="md" />
-                    <span className="min-w-0 flex-1"><span className="block truncate text-sm font-bold text-zinc-900">{pet.name}</span><span className="block truncate text-xs text-zinc-600">{pet.breed || (pet.species === 'cat' ? 'Gato' : 'Cão')}{pet.size ? ` · ${sizeLabel(pet.size)}` : ''}</span></span>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center gap-1.5">
+                        <span className="truncate text-sm font-bold text-zinc-900">{pet.name}</span>
+                        {selected && isMultiPetMode && (
+                          <span className="shrink-0 rounded-full bg-[#0d6e5a] px-1.5 py-0.2 text-[10px] font-bold text-white">
+                            #{selectedIdx + 1}
+                          </span>
+                        )}
+                      </span>
+                      <span className="block truncate text-xs text-zinc-600">{pet.breed || (pet.species === 'cat' ? 'Gato' : 'Cão')}{pet.size ? ` · ${sizeLabel(pet.size)}` : ''}</span>
+                    </span>
                     <span aria-hidden="true" className={`grid h-6 w-6 shrink-0 place-items-center rounded-full border ${selected ? 'border-[#0d6e5a] bg-[#0d6e5a] text-white' : 'border-zinc-300 text-transparent'}`}><Check size={14} /></span>
                   </button>;
                 })}
               </div>}
             </section>}
 
-            {form.petId && <>
+            {isMultiPetMode && (
+              <>
+                <MultiPetBookingSection
+                  selectedPets={selectedBookingPets}
+                  drafts={petDrafts}
+                  onChangeDrafts={updater => setPetDrafts(prev => updater(prev))}
+                  defaultStartsAt={form.startsAt}
+                  defaultProfessionalId={form.professionalId}
+                  onChangeDefaultStartsAt={value => {
+                    setForm(prev => ({ ...prev, startsAt: value }));
+                    setPetDrafts(prev =>
+                      prev.map(d => (d.startsAtCustomized ? d : { ...d, startsAt: value })),
+                    );
+                  }}
+                  onChangeDefaultProfessionalId={value => {
+                    setForm(prev => ({ ...prev, professionalId: value }));
+                    setPetDrafts(prev =>
+                      prev.map(d => (d.professionalCustomized ? d : { ...d, professionalId: value })),
+                    );
+                  }}
+                  onApplyDefaultsToAll={() =>
+                    setPetDrafts(prev =>
+                      prev.map(d => ({
+                        ...d,
+                        startsAt: form.startsAt,
+                        startsAtCustomized: false,
+                        professionalId: form.professionalId,
+                        professionalCustomized: false,
+                      })),
+                    )
+                  }
+                  services={services}
+                  operators={operators}
+                  packagesByPet={multiPackagesByPet}
+                  loadingPackagesByPet={loadingMultiPackagesByPet}
+                  packagesErrorByPet={multiPackagesErrorByPet}
+                  onRetryPackages={() => retryPackages(n => n + 1)}
+                  resolveService={getEffectiveServicePrice}
+                  transportConfig={{
+                    enabled: form.transportEnabled,
+                    mode: form.transportMode,
+                    singleFee: form.transportFee,
+                    splitMode: taxiSplitMode,
+                    chargePetId: taxiChargePetId,
+                    street: form.customerStreet,
+                    neighborhood: form.customerNeighborhood,
+                    reference: form.customerReference,
+                    notes: form.transportNotes,
+                  }}
+                  onToggleTransportEnabled={enabled => {
+                    transportEdited.current = true;
+                    setForm(prev => {
+                      if (enabled && !prev.customerStreet.trim() && !prev.customerNeighborhood.trim()) {
+                        const firstCustomer = selectedBookingPets[0]?.customer || selectedTutor;
+                        const addr = extractCustomerTaxiAddress(firstCustomer);
+                        if (addr.customerStreet || addr.customerNeighborhood || addr.customerReference) {
+                          return { ...prev, transportEnabled: true, ...addr };
+                        }
+                      }
+                      return { ...prev, transportEnabled: enabled };
+                    });
+                  }}
+                  onChangeTransportConfig={updater => {
+                    transportEdited.current = true;
+                    const currentConfig: MultiPetTransportConfig = {
+                      enabled: form.transportEnabled,
+                      mode: form.transportMode,
+                      singleFee: form.transportFee,
+                      splitMode: taxiSplitMode,
+                      chargePetId: taxiChargePetId,
+                      street: form.customerStreet,
+                      neighborhood: form.customerNeighborhood,
+                      reference: form.customerReference,
+                      notes: form.transportNotes,
+                    };
+                    const next = updater(currentConfig);
+                    setTaxiSplitMode(next.splitMode);
+                    setTaxiChargePetId(next.chargePetId);
+                    setForm(prev => ({
+                      ...prev,
+                      transportEnabled: next.enabled,
+                      transportMode: next.mode,
+                      transportFee: next.singleFee,
+                      customerStreet: next.street,
+                      customerNeighborhood: next.neighborhood,
+                      customerReference: next.reference,
+                      transportNotes: next.notes,
+                    }));
+                  }}
+                  saveAddressToCustomer={form.saveAddressToCustomer}
+                  onChangeSaveAddressToCustomer={val =>
+                    setForm(prev => ({ ...prev, saveAddressToCustomer: val }))
+                  }
+                  onUpdatePetSize={async (petId, size) => {
+                    try {
+                      await api.patch(`/petshop/pets/${petId}`, { size });
+                      toast.success(`Porte atualizado para ${sizeLabel(size)}!`);
+                      setPets(curr => curr.map(p => (p.id === petId ? { ...p, size } : p)));
+                      loadAppointments(false);
+                    } catch {
+                      toast.error('Erro ao salvar porte do pet.');
+                    }
+                  }}
+                  sizeLabel={sizeLabel}
+                  renderPetAvatar={pet => <PetAvatar pet={pet} size="md" />}
+                  inputClass={inputClass}
+                  tutorName={selectedTutor?.name || 'cliente'}
+                  tutorHasSavedAddress={Boolean(
+                    (selectedBookingPets[0]?.customer?.address || selectedTutor?.address || '').trim().length > 0,
+                  )}
+                />
+
+                {petDrafts.some(d => d.serviceIds.length === 0) && (
+                  <p className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900">
+                    Selecione pelo menos 1 serviço para:{' '}
+                    {petDrafts
+                      .filter(d => d.serviceIds.length === 0)
+                      .map(d => selectedBookingPets.find(p => p.id === d.petId)?.name || 'Pet')
+                      .join(', ')}
+                  </p>
+                )}
+
+                <label className="flex min-h-11 cursor-pointer items-center gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm font-semibold text-emerald-900">
+                  <input type="checkbox" checked={chargeNow} onChange={event => setChargeNow(event.target.checked)} className="h-5 w-5 accent-[#0d6e5a]" />
+                  Cobrar agora após criar os {selectedPetIds.length} agendamentos (1 por vez)
+                </label>
+                <button
+                  disabled={
+                    saving ||
+                    petDrafts.length < 2 ||
+                    petDrafts.some(
+                      d =>
+                        !d.startsAt ||
+                        d.serviceIds.length === 0 ||
+                        Boolean(loadingMultiPackagesByPet[d.petId]) ||
+                        Boolean(multiPackagesErrorByPet[d.petId]),
+                    )
+                  }
+                  className="w-full rounded-xl bg-[#0d6e5a] hover:bg-[#0a5747] text-white font-bold py-3.5 text-sm shadow-xs transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <CalendarDays size={16} />
+                  <span>{saving ? `Criando ${selectedPetIds.length} agendamentos…` : `Confirmar ${selectedPetIds.length} agendamentos`}</span>
+                </button>
+              </>
+            )}
+
+            {!isMultiPetMode && form.petId && <>
             {/* 3. CARD DE DETALHES DO PET SELECIONADO (Fiel ao Mockup Image 3) */}
             {form.petId && (() => {
               const selectedPetObj = pets.find(p => p.id === form.petId);
@@ -6036,9 +6660,9 @@ export default function PetshopAgendaPage() {
         chargingId={chargingId}
         onClose={() => setOpenPendingReceivables(false)}
         onOpenAppointment={apt => setSelectedAppointment(apt)}
-        onChargeAppointment={(apt, prepay, addonOnly) =>
-          handleChargeAppointment(apt, prepay, addonOnly)
-        }
+        onChargeAppointment={async (apt, prepay, addonOnly) => {
+          await handleChargeAppointment(apt, prepay, addonOnly);
+        }}
       />
     </div>
   );
