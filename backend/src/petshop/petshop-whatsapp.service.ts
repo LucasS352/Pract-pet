@@ -935,6 +935,7 @@ export class PetshopWhatsappService implements OnModuleInit, OnModuleDestroy {
       nome_loja?: string;
       endereco?: string;
       link_portal?: string;
+      link_loja?: string;
       saldo_pacote?: string | number;
       validade_pacote?: string;
       dias_sem_vir?: string | number;
@@ -949,6 +950,7 @@ export class PetshopWhatsappService implements OnModuleInit, OnModuleDestroy {
       '{nome_loja}': vars.nome_loja || 'Pet Shop',
       '{endereco}': vars.endereco || '',
       '{link_portal}': vars.link_portal || '',
+      '{link_loja}': vars.link_loja || '',
       '{saldo_pacote}': String(vars.saldo_pacote ?? ''),
       '{validade_pacote}': vars.validade_pacote || '',
       '{dias_sem_vir}': String(vars.dias_sem_vir ?? ''),
@@ -982,6 +984,23 @@ export class PetshopWhatsappService implements OnModuleInit, OnModuleDestroy {
     });
 
     const shopName = tenant?.nomeFantasia || tenant?.name || tenant?.razaoSocial || 'Pract Pet';
+    let tvPublicId = tenant?.tvPublicId || null;
+    if (tenant && !tvPublicId && typeof this.heart?.tenant?.update === 'function') {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const candidate = randomBytes(4).toString('hex').toUpperCase();
+        try {
+          await this.heart.tenant.update({
+            where: { id: tenantId },
+            data: { tvPublicId: candidate },
+          });
+          tvPublicId = candidate;
+          break;
+        } catch {
+          // retry unique candidate
+        }
+      }
+    }
+
     const addressParts = [
       tenant?.logradouro,
       tenant?.numero,
@@ -992,7 +1011,7 @@ export class PetshopWhatsappService implements OnModuleInit, OnModuleDestroy {
     return {
       shopName,
       address: addressParts.join(', ') || 'Consulte nossa recepção',
-      tvPublicId: tenant?.tvPublicId || null,
+      tvPublicId,
     };
   }
 
@@ -1826,5 +1845,355 @@ export class PetshopWhatsappService implements OnModuleInit, OnModuleDestroy {
     } finally {
       rt.processingQueue = false;
     }
+  }
+
+  // ===========================================================================
+  // 4. DISPARO EM MASSA GRADUAL DE DIVULGAÇÃO DO PORTAL (ANTI-BLOQUEIO)
+  // ===========================================================================
+
+  private formatPetNamesList(pets: Array<{ name?: string | null }> | undefined): string {
+    const names = (pets || []).map(p => String(p?.name || '').trim()).filter(Boolean);
+    if (names.length === 0) return 'seu pet';
+    if (names.length === 1) return names[0];
+    if (names.length === 2) return `${names[0]} e ${names[1]}`;
+    return `${names.slice(0, -1).join(', ')} e ${names[names.length - 1]}`;
+  }
+
+  private buildPublicBookingUrl(tvPublicId: string | null): string {
+    const baseUrl = (process.env.PUBLIC_APP_URL || 'http://localhost:3531').replace(/\/$/, '');
+    return tvPublicId ? `${baseUrl}/agendar/${tvPublicId}` : `${baseUrl}/agendar`;
+  }
+
+  private async collectBroadcastCandidates(
+    prisma: any,
+    options?: { audience?: string; skipRecentHours?: number; customerIds?: string[] },
+  ) {
+    const audience =
+      options?.audience === 'with_package' || options?.audience === 'without_package' || options?.audience === 'selected'
+        ? options.audience
+        : 'all';
+    const skipRecentHours = Math.max(0, Math.min(720, Number(options?.skipRecentHours ?? 24) || 0));
+    const cutoff = skipRecentHours > 0 ? new Date(Date.now() - skipRecentHours * 3600_000) : null;
+
+    const [customers, recentJobs, pendingJobs, portalRow] = await Promise.all([
+      prisma.customer.findMany({
+        where: { active: true },
+        orderBy: { name: 'asc' },
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          whatsappOptIn: true,
+          pets: {
+            where: { active: true },
+            orderBy: { name: 'asc' },
+            select: { id: true, name: true },
+          },
+          petPackages: {
+            where: { status: 'active' },
+            select: { id: true, expiresAt: true },
+          },
+        },
+      }),
+      prisma.petshopNotificationJob.findMany({
+        where: {
+          triggerType: 'PORTAL_BROADCAST',
+          status: 'SENT',
+          ...(cutoff ? { sentAt: { gte: cutoff } } : {}),
+        },
+        select: { customerId: true, recipientPhone: true, sentAt: true },
+      }),
+      prisma.petshopNotificationJob.findMany({
+        where: { triggerType: 'PORTAL_BROADCAST', status: 'PENDING' },
+        select: { id: true, customerId: true, recipientPhone: true, scheduledFor: true },
+      }),
+      typeof prisma?.tenantSettings?.findUnique === 'function'
+        ? prisma.tenantSettings.findUnique({ where: { id: 'petshop_portal_config' } }).catch(() => null)
+        : null,
+    ]);
+
+    const selectedSet =
+      Array.isArray(options?.customerIds) && options!.customerIds.length > 0
+        ? new Set(options!.customerIds.map(String))
+        : null;
+
+    const pendingCustomerSet = new Set<string>(pendingJobs.map((j: any) => String(j.customerId)));
+    const pendingPhoneSet = new Set<string>(pendingJobs.map((j: any) => String(j.recipientPhone)));
+    const recentByCustomer = new Map<string, Date>();
+    const recentByPhone = new Map<string, Date>();
+    for (const j of recentJobs) {
+      if (j.sentAt) {
+        if (!recentByCustomer.has(j.customerId) || j.sentAt > recentByCustomer.get(j.customerId)!) {
+          recentByCustomer.set(j.customerId, j.sentAt);
+        }
+        if (!recentByPhone.has(j.recipientPhone) || j.sentAt > recentByPhone.get(j.recipientPhone)!) {
+          recentByPhone.set(j.recipientPhone, j.sentAt);
+        }
+      }
+    }
+
+    const seenPhones = new Set<string>();
+    let optedOutCount = 0;
+    let invalidPhoneCount = 0;
+    let duplicatePhoneCount = 0;
+    let recentlySentSkippedCount = 0;
+    let pendingSkippedCount = 0;
+    let packageCustomersCount = 0;
+    let standaloneCustomersCount = 0;
+
+    const recipients: Array<{
+      id: string;
+      name: string;
+      firstName: string;
+      phone: string;
+      petNames: string;
+      primaryPetId: string | null;
+      hasActivePackage: boolean;
+      recentSentAt: string | null;
+    }> = [];
+
+    for (const c of customers) {
+      if (c.whatsappOptIn === false) {
+        optedOutCount++;
+        continue;
+      }
+      const normalized = this.normalizeBrazilPhone(c.phone);
+      if (normalized.length < 12) {
+        invalidPhoneCount++;
+        continue;
+      }
+      if (seenPhones.has(normalized)) {
+        duplicatePhoneCount++;
+        continue;
+      }
+      seenPhones.add(normalized);
+
+      const hasActivePackage = Array.isArray(c.petPackages) && c.petPackages.length > 0;
+      if (hasActivePackage) packageCustomersCount++;
+      else standaloneCustomersCount++;
+
+      if (audience === 'with_package' && !hasActivePackage) continue;
+      if (audience === 'without_package' && hasActivePackage) continue;
+      if (selectedSet && !selectedSet.has(c.id)) continue;
+
+      if (pendingCustomerSet.has(c.id) || pendingPhoneSet.has(normalized)) {
+        pendingSkippedCount++;
+        continue;
+      }
+
+      const recentAt = recentByCustomer.get(c.id) || recentByPhone.get(normalized) || null;
+      if (cutoff && recentAt) {
+        recentlySentSkippedCount++;
+        continue;
+      }
+
+      const trimmedName = String(c.name || '').trim() || 'Tutor';
+      recipients.push({
+        id: c.id,
+        name: trimmedName,
+        firstName: trimmedName.split(/\s+/)[0] || trimmedName,
+        phone: normalized,
+        petNames: this.formatPetNamesList(c.pets),
+        primaryPetId: c.pets?.[0]?.id || null,
+        hasActivePackage,
+        recentSentAt: recentAt ? recentAt.toISOString() : null,
+      });
+    }
+
+    const rawPortalCfg =
+      portalRow?.paymentMethodsConfig && typeof portalRow.paymentMethodsConfig === 'object'
+        ? (portalRow.paymentMethodsConfig as Record<string, any>)
+        : null;
+    const portalEnabled = rawPortalCfg && rawPortalCfg.enabled !== undefined ? Boolean(rawPortalCfg.enabled) : true;
+
+    return {
+      portalEnabled,
+      pendingBroadcastJobs: pendingJobs.length,
+      sentRecentCount: recentJobs.length,
+      counts: {
+        totalCustomers: customers.length,
+        eligibleCount: recipients.length,
+        optedOutCount,
+        invalidPhoneCount,
+        duplicatePhoneCount,
+        recentlySentSkippedCount,
+        pendingSkippedCount,
+        packageCustomersCount,
+        standaloneCustomersCount,
+      },
+      recipients,
+    };
+  }
+
+  async getPortalBroadcastPreview(query?: { audience?: string; skipRecentHours?: string | number }) {
+    const { tenantId } = this.tenantContext.get();
+    const prisma = await this.prisma();
+    const [shopMeta, summary, sessionStatus] = await Promise.all([
+      this.resolveShopMetadata(tenantId),
+      this.collectBroadcastCandidates(prisma, {
+        audience: query?.audience,
+        skipRecentHours: query?.skipRecentHours !== undefined ? Number(query.skipRecentHours) : 24,
+      }),
+      this.getSessionStatus(),
+    ]);
+
+    const publicBookingUrl = this.buildPublicBookingUrl(shopMeta.tvPublicId);
+    const defaultMessage = [
+      'Olá, {nome_tutor}! 🐾 Tudo bem?',
+      '',
+      'Agora na *{nome_loja}* você já pode agendar o atendimento de *{nome_pet}* direto pelo celular no nosso Agendamento Online!',
+      '',
+      'Acesse o link abaixo para escolher o melhor dia e horário:',
+      '{link_loja}',
+      '',
+      'É rapidinho: informe seu WhatsApp, escolha os serviços e já garanta sua vaga. Qualquer dúvida estamos por aqui!',
+    ].join('\n');
+
+    return {
+      connected: sessionStatus.status === 'CONNECTED',
+      sessionStatus: sessionStatus.status,
+      connectedPhone: sessionStatus.connectedPhone,
+      shopName: shopMeta.shopName,
+      address: shopMeta.address,
+      publicBookingUrl,
+      portalEnabled: summary.portalEnabled,
+      pendingBroadcastJobs: summary.pendingBroadcastJobs,
+      sentRecentCount: summary.sentRecentCount,
+      counts: summary.counts,
+      defaultMessage,
+      recipients: summary.recipients,
+    };
+  }
+
+  async sendPortalBroadcast(body: {
+    messageTemplate?: string;
+    audience?: string;
+    customerIds?: string[];
+    intervalSeconds?: number;
+    skipRecentHours?: number;
+  }) {
+    const { tenantId, databaseUrl } = this.tenantContext.get();
+    const messageTemplate = String(body?.messageTemplate || '').trim();
+    if (!messageTemplate) {
+      throw new BadRequestException('Digite a mensagem que será enviada para os clientes.');
+    }
+    if (messageTemplate.length > 2000) {
+      throw new BadRequestException('A mensagem de divulgação deve ter no máximo 2000 caracteres.');
+    }
+
+    const rt = this.getOrCreateRuntime(tenantId);
+    if (rt.status !== 'CONNECTED' || !rt.socket) {
+      throw new BadRequestException(
+        'O WhatsApp da loja não está conectado. Leia o QR Code em Central WhatsApp → Conexão antes de iniciar o disparo.',
+      );
+    }
+
+    const prisma = await this.prisma();
+    const intervalSeconds = Math.max(10, Math.min(60, Math.round(Number(body?.intervalSeconds) || 15)));
+    const skipRecentHours =
+      body?.skipRecentHours !== undefined ? Math.max(0, Math.min(720, Number(body.skipRecentHours) || 0)) : 24;
+
+    const [shopMeta, summary] = await Promise.all([
+      this.resolveShopMetadata(tenantId),
+      this.collectBroadcastCandidates(prisma, {
+        audience: body?.audience,
+        customerIds: body?.customerIds,
+        skipRecentHours,
+      }),
+    ]);
+
+    if (summary.recipients.length === 0) {
+      throw new BadRequestException(
+        'Nenhum tutor elegível encontrado para este filtro (verifique opt-in, telefones válidos ou envios recentes).',
+      );
+    }
+
+    const publicBookingUrl = this.buildPublicBookingUrl(shopMeta.tvPublicId);
+    const needsIndividualTokenLink = messageTemplate.includes('{link_portal}');
+    const campaignId = randomBytes(6).toString('hex');
+    const baseMs = Date.now();
+    const intervalMs = intervalSeconds * 1000;
+
+    const jobsData: any[] = [];
+    for (let idx = 0; idx < summary.recipients.length; idx++) {
+      const recipient = summary.recipients[idx];
+      const personalPortalUrl =
+        needsIndividualTokenLink && shopMeta.tvPublicId
+          ? await this.ensureCustomerPortalLink(prisma, recipient.id, shopMeta.tvPublicId).catch(() => publicBookingUrl)
+          : publicBookingUrl;
+
+      const messageContent = this.renderTemplate(messageTemplate, {
+        nome_tutor: recipient.firstName,
+        nome_pet: recipient.petNames,
+        nome_loja: shopMeta.shopName,
+        endereco: shopMeta.address,
+        link_loja: publicBookingUrl,
+        link_portal: personalPortalUrl,
+      });
+
+      const jitterMs = idx === 0 ? 0 : Math.floor(Math.random() * 2500);
+      const scheduledFor = new Date(baseMs + idx * intervalMs + jitterMs);
+      const expiresAt = new Date(scheduledFor.getTime() + 24 * 3600_000);
+
+      jobsData.push({
+        idempotencyKey: `portal_broadcast:${campaignId}:${recipient.id}:${recipient.phone}`.slice(0, 190),
+        ruleId: null,
+        triggerType: 'PORTAL_BROADCAST',
+        customerId: recipient.id,
+        petId: recipient.primaryPetId,
+        appointmentId: null,
+        recipientPhone: recipient.phone,
+        recipientName: recipient.name,
+        petName: recipient.petNames,
+        messageContent,
+        mediaUrl: null,
+        status: 'PENDING',
+        scheduledFor,
+        expiresAt,
+        nextAttemptAt: scheduledFor,
+      });
+    }
+
+    if (typeof prisma.petshopNotificationJob?.createMany === 'function') {
+      await prisma.petshopNotificationJob.createMany({ data: jobsData });
+    } else {
+      for (const row of jobsData) {
+        await prisma.petshopNotificationJob.create({ data: row });
+      }
+    }
+
+    // Inicia imediatamente o primeiro envio e deixa o cron escoar o restante no ritmo seguro configurado
+    this.processTenantQueue(tenantId, databaseUrl).catch(() => {});
+
+    const estimatedMinutes = Math.max(1, Math.ceil((jobsData.length * intervalSeconds) / 60));
+    const estimatedFinishAt = jobsData[jobsData.length - 1]?.scheduledFor?.toISOString() || new Date().toISOString();
+
+    return {
+      success: true,
+      campaignId,
+      enqueuedCount: jobsData.length,
+      skippedCount: summary.counts.recentlySentSkippedCount + summary.counts.pendingSkippedCount,
+      intervalSeconds,
+      estimatedMinutes,
+      estimatedFinishAt,
+    };
+  }
+
+  async cancelPortalBroadcast() {
+    const prisma = await this.prisma();
+    const result = await prisma.petshopNotificationJob.updateMany({
+      where: {
+        triggerType: 'PORTAL_BROADCAST',
+        status: 'PENDING',
+      },
+      data: {
+        status: 'CANCELLED_STALE',
+        lastError: 'Divulgação em massa cancelada pelo operador.',
+      },
+    });
+    return {
+      success: true,
+      cancelledCount: result.count || 0,
+    };
   }
 }

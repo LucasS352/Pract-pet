@@ -1,7 +1,8 @@
 import { ReceptionRegistrationModal } from './ReceptionRegistrationModal';
 import { PortalBookingConfigModal } from './PortalBookingConfigModal';
+import { PortalBroadcastModal } from './PortalBroadcastModal';
 import { FormEvent, useEffect, useState } from 'react';
-import { Bell, BellOff, Globe, Link2, MapPin, MessageCircle, PackageCheck, PawPrint, Pencil, Phone, Plus, Search, Users, X } from 'lucide-react';
+import { Bell, BellOff, Globe, Link2, MapPin, Megaphone, MessageCircle, PackageCheck, PawPrint, Pencil, Phone, Plus, Search, Users, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '@/lib/api';
 import { getFullUrl } from '@/lib/getFullUrl';
@@ -34,6 +35,7 @@ export default function PetshopTutorsPage() {
   const [mobileFilter, setMobileFilter] = useState<'all' | 'package' | 'optin'>('all');
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [openPortalConfig, setOpenPortalConfig] = useState(false);
+  const [openBroadcastModal, setOpenBroadcastModal] = useState(false);
   const [portalLinkLoadingId, setPortalLinkLoadingId] = useState<string | null>(null);
 
   const handleCopyTutorPortalLink = async (tutor: Tutor) => {
@@ -186,11 +188,11 @@ export default function PetshopTutorsPage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-2">
+      <div className="grid grid-cols-3 gap-2">
         <button
           type="button"
           onClick={handleOpenNew}
-          className="flex h-11 w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[#0d6e5a] px-3 text-xs font-semibold text-white shadow-xs"
+          className="flex h-11 w-full cursor-pointer items-center justify-center gap-1 rounded-xl bg-[#0d6e5a] px-2 text-xs font-semibold text-white shadow-xs"
         >
           <Plus size={15} strokeWidth={2.5} />
           Novo tutor
@@ -198,10 +200,18 @@ export default function PetshopTutorsPage() {
         <button
           type="button"
           onClick={() => setOpenPortalConfig(true)}
-          className="flex h-11 w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-[#0d6e5a]/30 bg-white px-3 text-xs font-semibold text-[#0d6e5a] shadow-xs"
+          className="flex h-11 w-full cursor-pointer items-center justify-center gap-1 rounded-xl border border-[#0d6e5a]/30 bg-white px-2 text-xs font-semibold text-[#0d6e5a] shadow-xs"
         >
-          <Globe size={15} />
+          <Globe size={14} />
           Link Online
+        </button>
+        <button
+          type="button"
+          onClick={() => setOpenBroadcastModal(true)}
+          className="flex h-11 w-full cursor-pointer items-center justify-center gap-1 rounded-xl border border-emerald-300 bg-emerald-50 px-2 text-xs font-semibold text-emerald-800 shadow-xs"
+        >
+          <Megaphone size={14} />
+          Divulgar
         </button>
       </div>
 
@@ -361,7 +371,15 @@ export default function PetshopTutorsPage() {
       title="Tutores"
       description="Responsáveis e contatos dos pets."
       action={
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            className={`${secondaryButton} flex items-center gap-1.5 border-emerald-200 bg-emerald-50/80 text-emerald-800 hover:bg-emerald-100`}
+            onClick={() => setOpenBroadcastModal(true)}
+          >
+            <Megaphone aria-hidden="true" size={16} />
+            Divulgar no WhatsApp
+          </button>
           <button
             type="button"
             className={`${secondaryButton} flex items-center gap-1.5`}
@@ -437,6 +455,7 @@ export default function PetshopTutorsPage() {
 
     {open && !editingTutor && <ReceptionRegistrationModal onClose={() => setOpen(false)} onSaved={() => { setOpen(false); void load(false); }} />}
     <PortalBookingConfigModal open={openPortalConfig} onClose={() => setOpenPortalConfig(false)} />
+    <PortalBroadcastModal open={openBroadcastModal} onClose={() => setOpenBroadcastModal(false)} />
     {open && editingTutor && <Modal title="Editar tutor" onClose={() => { setOpen(false); setEditingTutor(null); }} maxWidth="sm:max-w-2xl">
       <form onSubmit={submit} className="grid gap-4 sm:grid-cols-2">
         {/* 1. Imagem / Foto do tutor no topo */}

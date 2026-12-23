@@ -284,4 +284,22 @@ export class PetshopController {
   retryWhatsappJob(@Param('id') id: string) {
     return this.whatsapp.retryJob(id);
   }
+
+  @Get('whatsapp/broadcast/preview')
+  getWhatsappBroadcastPreview(
+    @Query('audience') audience?: string,
+    @Query('skipRecentHours') skipRecentHours?: string,
+  ) {
+    return this.whatsapp.getPortalBroadcastPreview({ audience, skipRecentHours });
+  }
+
+  @Post('whatsapp/broadcast/send')
+  sendWhatsappBroadcast(@Body() body: any) {
+    return this.whatsapp.sendPortalBroadcast(body);
+  }
+
+  @Post('whatsapp/broadcast/cancel')
+  cancelWhatsappBroadcast() {
+    return this.whatsapp.cancelPortalBroadcast();
+  }
 }
