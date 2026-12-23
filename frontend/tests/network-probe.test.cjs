@@ -85,10 +85,11 @@ test('old /api clients are internally rewritten without a redirect or TLS change
 
 test('real Nginx: /api and /api/ preserve queries/methods, return JSON with no HTTP redirect', { skip: !process.env.PDV_TEST_NGINX_IMAGE, timeout: 30000 }, () => {
   const docker = args => execFileSync('docker', args, { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] });
+  // Nginx resolves the variable upstream through Docker DNS, bypassing /etc/hosts.
+  const network = docker(['network', 'create', '--internal', 'probe-' + require('node:crypto').randomUUID()]).trim();
   let id;
   try {
-    id = docker(['run', '--rm', '-d', '--network', 'none', '--read-only', '--tmpfs', '/var/cache/nginx', '--tmpfs', '/var/run', '--tmpfs', '/tmp',
-      '--add-host', 'backend:127.0.0.1',
+    id = docker(['run', '--rm', '-d', '--network', network, '--network-alias', 'backend', '--read-only', '--tmpfs', '/var/cache/nginx', '--tmpfs', '/var/run', '--tmpfs', '/tmp',
       '--mount', `type=bind,source=${path.join(root, 'nginx.conf')},target=/etc/nginx/conf.d/default.conf,readonly`,
       '--mount', `type=bind,source=${path.join(__dirname, 'fixtures/probe-backend.conf')},target=/etc/nginx/conf.d/probe-backend.conf,readonly`,
       process.env.PDV_TEST_NGINX_IMAGE]).trim();
@@ -104,5 +105,6 @@ test('real Nginx: /api and /api/ preserve queries/methods, return JSON with no H
     }
   } finally {
     if (id && /^[a-f0-9]{64}$/.test(id)) docker(['rm', '-f', id]);
+    docker(['network', 'rm', network]);
   }
 });

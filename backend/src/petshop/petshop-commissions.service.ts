@@ -16,7 +16,6 @@ const OPEN_COMMISSION_STATES = ['PENDING', 'AWAITING_PAYMENT'];
 // Transações com laços de recálculo/criação em lote precisam de mais que os 5 s padrão do Prisma.
 const LONG_TX_OPTIONS = { timeout: 60_000, maxWait: 10_000 };
 const RECALC_PAGE_SIZE = 500;
-const RECALC_MAX_ROWS = 3000;
 const wantsRecalculation = (value: unknown) => value === true || value === 'true' || value === '1';
 
 const currentPeriod = () => {
@@ -73,7 +72,8 @@ export class PetshopCommissionsService {
     const serviceId = body?.serviceId ? String(body.serviceId) : null;
     const operatorId = body?.operatorId ? String(body.operatorId) : null;
     const rawSize = String(body?.size || 'all').trim().toLowerCase();
-    const size = VALID_PET_SIZES.has(rawSize) ? rawSize : 'all';
+    const size = this.normalizePetSize(rawSize);
+    if (size === 'all' && rawSize !== 'all') throw new BadRequestException('Porte inválido.');
     const kind = String(body?.kind || 'NONE').toUpperCase();
     if (!/^[a-z0-9_-]{2,60}$/.test(stageKey)) throw new BadRequestException('Etapa inválida.');
     if (!['NONE', 'PERCENT', 'FIXED'].includes(kind)) throw new BadRequestException('Tipo de comissão inválido.');
@@ -369,6 +369,8 @@ export class PetshopCommissionsService {
     if (!rule) throw new NotFoundException('Regra de comissão não encontrada.');
 
     return db.$transaction(async tx => {
+      // Uma versão histórica não pode desligar as configurações da regra ativa mais recente.
+      if (!rule.active) return { deleted: true, id, recalculatedPendingCount: 0 };
       if (rule.active) {
         await tx.petCommissionRule.update({ where: { id }, data: { active: false } });
       }
@@ -472,15 +474,36 @@ export class PetshopCommissionsService {
     const rules = await tx.petCommissionRule.findMany({ where: { stageKey, active: true } });
     const bases = this.bases(appointment.services);
     const petSize = appointment?.pet?.size || null;
+    const itemStageKeys = (item: any): Set<string> => {
+      const svcNameLower = String(item.service?.name || item.nameSnapshot || '').toLowerCase();
+      const configured = Array.isArray(item.service?.customStages) && item.service.customStages.length
+        ? item.service.customStages
+        : this.pricing.suggestStages(item.service?.name || item.nameSnapshot, item.service?.category);
+      const keys = new Set<string>(
+        configured.map((stage: any) => (typeof stage === 'string' ? stage : stage?.key)).filter(Boolean),
+      );
+      if (svcNameLower.includes('banho')) keys.add('bathing');
+      return keys;
+    };
+    const anyCatalogClaimsStage = appointment.services.some(
+      (item: any) => bases.has(item.id) && itemStageKeys(item).has(stageKey),
+    );
+    const appointmentStageKeys = new Set<string>(
+      (Array.isArray(appointment.customStages) ? appointment.customStages : [])
+        .map((stage: any) => (typeof stage === 'string' ? stage : stage?.key))
+        .filter(Boolean),
+    );
+    if (!anyCatalogClaimsStage && appointmentStageKeys.has(stageKey) && bases.size > 1) {
+      throw new BadRequestException('Etapa herdada sem serviço identificável neste atendimento. Configure a etapa no serviço correto antes de apontar o profissional.');
+    }
     for (const item of appointment.services) {
       const base = bases.get(item.id);
       if (!base) continue;
-      const svcNameLower = String(item.service?.name || item.nameSnapshot || '').toLowerCase();
-      const configured = Array.isArray(item.service?.customStages) && item.service.customStages.length
-        ? item.service.customStages : this.pricing.suggestStages(item.service?.name || item.nameSnapshot, item.service?.category);
-      const configuredKeys = new Set(configured.map((stage: any) => (typeof stage === 'string' ? stage : stage?.key)));
-      if (svcNameLower.includes('banho')) configuredKeys.add('bathing');
-      if (!configuredKeys.has(stageKey)) continue;
+      const configuredKeys = itemStageKeys(item);
+      // Preserva comissões em atendimentos antigos quando a etapa herdada em appointment.customStages
+      // foi removida do catálogo atual do serviço após o agendamento ter sido criado.
+      const inheritedByAppointment = !anyCatalogClaimsStage && appointmentStageKeys.has(stageKey);
+      if (!configuredKeys.has(stageKey) && !inheritedByAppointment) continue;
       const existing = (tx.petCommission as any)?.findUnique ? await (tx.petCommission as any).findUnique({
         where: { appointmentServiceId_stageKey: { appointmentServiceId: item.id, stageKey } },
       }) : null;
@@ -493,9 +516,9 @@ export class PetshopCommissionsService {
       }
       const amount = rule.kind === 'PERCENT' ? money(base.mul(rule.value).div(100)) : rule.kind === 'FIXED' ? money(D(rule.value)) : ZERO;
       if (existing) {
-        if (existing.state === 'PENDING' || existing.state === 'AWAITING_PAYMENT') {
-          await tx.petCommission.update({
-            where: { id: existing.id },
+        if ((existing.state === 'PENDING' || existing.state === 'AWAITING_PAYMENT') && !existing.closingId) {
+          const changed = await tx.petCommission.updateMany({
+            where: { id: existing.id, state: { in: OPEN_COMMISSION_STATES }, closingId: null },
             data: {
               operatorId,
               executedAt: existing.executedAt || at,
@@ -507,6 +530,7 @@ export class PetshopCommissionsService {
               amount,
             },
           });
+          if (changed.count !== 1) throw new ConflictException('Comissão alterada simultaneamente. Atualize o atendimento.');
         }
         continue;
       }
@@ -752,7 +776,7 @@ export class PetshopCommissionsService {
     };
   }
 
-  /** Lê lançamentos em aberto em páginas (sem o corte silencioso de 500); acima do teto sinaliza truncated. */
+  /** Percorre todas as páginas; um timeout aborta a transação inteira, nunca confirma um recálculo parcial. */
   private async findOpenCommissionsPaged(tx: Prisma.TransactionClient, where: any): Promise<{ rows: any[]; truncated: boolean }> {
     const rows: any[] = [];
     let cursorId: string | null = null;
@@ -765,7 +789,6 @@ export class PetshopCommissionsService {
       });
       rows.push(...page);
       if (page.length < RECALC_PAGE_SIZE) return { rows, truncated: false };
-      if (rows.length >= RECALC_MAX_ROWS) return { rows, truncated: true };
       cursorId = page[page.length - 1].id;
     }
   }
@@ -779,6 +802,7 @@ export class PetshopCommissionsService {
       where: {
         appointmentId,
         state: { in: ['PENDING', 'AWAITING_PAYMENT'] },
+        closingId: null,
       },
     });
     if (!pendingComms.length) return 0;
@@ -813,6 +837,8 @@ export class PetshopCommissionsService {
       tx =>
         this.recalculatePendingForScopeInTx(tx, {
           operatorId,
+          stageKey: body?.stageKey || null,
+          serviceId: body?.serviceId || null,
           commissionId,
           range,
         }),

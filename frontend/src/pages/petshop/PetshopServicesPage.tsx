@@ -31,12 +31,12 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '@/lib/api';
-import type { PetService } from './types';
+import type { PendingStageSyncResponse, PetService } from './types';
 import { money, stripServiceInternalTags } from './types';
 import { CatalogTabs, EmptyState, ListSkeleton, pageClass, PageHeader, primaryButton, secondaryButton } from './ui';
 import { ServiceEditorModal } from './ServiceEditorModal';
 import { ManageStoreStagesModal } from './ManageStoreStagesModal';
-import { Workflow } from 'lucide-react';
+import { AlertTriangle, RefreshCw, Workflow } from 'lucide-react';
 
 type ServiceCategory = 'Higiene e Estética' | 'Saúde' | 'Estética e Spa' | 'Outros';
 type TargetPetGroup = 'Cães e Gatos' | 'Cães' | 'Gatos';
@@ -332,6 +332,11 @@ export default function PetshopServicesPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [stagesModalOpen, setStagesModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [pendingStageSync, setPendingStageSync] = useState<PendingStageSyncResponse>({
+    totalPendingCount: 0,
+    byService: [],
+  });
+  const [syncingAllStages, setSyncingAllStages] = useState(false);
 
   // Filtros
   const [search, setSearch] = useState('');
@@ -343,11 +348,48 @@ export default function PetshopServicesPage() {
 
   const load = (showLoading = true) => {
     if (showLoading) setLoading(true);
-    return api
-      .get<PetService[]>('/petshop/services', { params: { includeInactive: true } })
-      .then(response => setItems(response.data))
+    return Promise.all([
+      api.get<PetService[]>('/petshop/services', { params: { includeInactive: true } }),
+      api
+        .get<PendingStageSyncResponse>('/petshop/stages/pending-sync')
+        .catch((error: any) => {
+          if (error?.response?.status !== 403) toast.error('Não foi possível atualizar a contagem de etapas pendentes.');
+          return { data: null };
+        }),
+    ])
+      .then(([servicesRes, pendingRes]) => {
+        setItems(servicesRes.data);
+        if (pendingRes.data) setPendingStageSync(pendingRes.data);
+      })
       .catch(() => toast.error('Erro ao carregar serviços.'))
       .finally(() => setLoading(false));
+  };
+
+  // Um atendimento pode aparecer em vários serviços; somar essas contagens duplica o total.
+  const totalPendingStageSync = pendingStageSync.totalPendingCount;
+
+  const handleSyncAllPendingStages = async () => {
+    if (syncingAllStages) return;
+    setSyncingAllStages(true);
+    try {
+      const res = await api.post<{ updatedCount: number; updatedServicesCount: number }>(
+        '/petshop/stages/sync-all',
+        {},
+      );
+      const updatedCount = Number(res.data?.updatedCount || 0);
+      if (updatedCount > 0) {
+        toast.success(
+          `${updatedCount} agendamento(s) em aberto atualizado(s) com as etapas atuais dos serviços!`,
+        );
+      } else {
+        toast.info('Nenhum agendamento em aberto precisava atualizar etapas.');
+      }
+      await load(false);
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Erro ao atualizar etapas dos agendamentos.');
+    } finally {
+      setSyncingAllStages(false);
+    }
   };
 
   useEffect(() => {
@@ -596,10 +638,19 @@ export default function PetshopServicesPage() {
           <button
             type="button"
             onClick={() => setStagesModalOpen(true)}
-            className="flex-1 flex min-h-11 items-center justify-center gap-1.5 rounded-xl border border-zinc-200 bg-white py-2.5 px-3 text-xs font-bold text-zinc-700 shadow-2xs hover:bg-zinc-50 transition cursor-pointer"
+            className={`flex-1 flex min-h-11 items-center justify-center gap-1.5 rounded-xl border py-2.5 px-3 text-xs font-bold shadow-2xs transition cursor-pointer ${
+              totalPendingStageSync > 0
+                ? 'border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100'
+                : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
+            }`}
           >
-            <Workflow size={15} className="text-teal-700" />
+            <Workflow size={15} className={totalPendingStageSync > 0 ? 'text-amber-700' : 'text-teal-700'} />
             <span>Etapas da Loja</span>
+            {totalPendingStageSync > 0 && (
+              <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-amber-600 px-1.5 text-[10px] font-extrabold text-white">
+                {totalPendingStageSync}
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -622,12 +673,25 @@ export default function PetshopServicesPage() {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                className={secondaryButton}
+                className={
+                  totalPendingStageSync > 0
+                    ? 'inline-flex items-center justify-center rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs sm:text-sm font-bold text-amber-950 shadow-xs transition hover:bg-amber-100 cursor-pointer'
+                    : secondaryButton
+                }
                 onClick={() => setStagesModalOpen(true)}
-                title="Personalizar nomes das etapas e criar etapas adicionais para o Pet Shop"
+                title="Personalizar nomes das etapas, criar etapas adicionais e sincronizar agendamentos"
               >
-                <Workflow aria-hidden="true" className="mr-1.5 inline text-teal-700" size={17} />
+                <Workflow
+                  aria-hidden="true"
+                  className={`mr-1.5 inline ${totalPendingStageSync > 0 ? 'text-amber-700' : 'text-teal-700'}`}
+                  size={17}
+                />
                 Etapas da Loja
+                {totalPendingStageSync > 0 && (
+                  <span className="ml-2 inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-amber-600 px-1.5 text-[11px] font-extrabold text-white">
+                    {totalPendingStageSync}
+                  </span>
+                )}
               </button>
               <button type="button" className={primaryButton} onClick={openNew}>
                 <Plus aria-hidden="true" className="mr-1.5 inline" size={17} />
@@ -786,6 +850,63 @@ export default function PetshopServicesPage() {
       <div className="hidden md:block">
         <CatalogTabs />
       </div>
+
+      {totalPendingStageSync > 0 && (
+        <section
+          aria-label="Agendamentos pendentes de atualização de etapas"
+          className="mb-4 rounded-2xl border-2 border-amber-300 bg-amber-50/95 p-4 shadow-sm"
+        >
+          <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+            <div className="flex items-start gap-3">
+              <span className="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-amber-100 text-amber-800 border border-amber-200">
+                <AlertTriangle size={20} aria-hidden="true" />
+              </span>
+              <div className="space-y-1">
+                <h2 className="text-sm font-bold text-amber-950">
+                  {totalPendingStageSync} agendamento(s) em aberto precisam atualizar etapas
+                </h2>
+                <p className="text-xs text-amber-900">
+                  Agendamentos marcados antes de editar o fluxo de um serviço mantêm etapas antigas e podem não acompanhar as etapas e comissões atuais. Clique para atualizar todos os abertos de uma vez (os já iniciados ou concluídos não são alterados).
+                </p>
+                {pendingStageSync.byService.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {pendingStageSync.byService.map(svc => (
+                      <span
+                        key={svc.serviceId}
+                        className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-amber-950"
+                      >
+                        <span>{svc.serviceName}</span>
+                        <strong className="text-amber-700">({svc.pendingCount})</strong>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setStagesModalOpen(true)}
+                className="rounded-xl border border-amber-300 bg-white px-3.5 py-2 text-xs font-bold text-amber-950 shadow-2xs transition hover:bg-amber-100/60 cursor-pointer"
+              >
+                Abrir Etapas ({totalPendingStageSync})
+              </button>
+              <button
+                type="button"
+                disabled={syncingAllStages}
+                onClick={() => void handleSyncAllPendingStages()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-amber-700 disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw size={14} className={syncingAllStages ? 'animate-spin' : ''} />
+                {syncingAllStages
+                  ? 'Atualizando agendamentos...'
+                  : 'Atualizar todos os agendamentos agora'}
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
 
       <section aria-label="Serviço padrão Táxi Dog" className="mb-4 flex flex-col gap-3 rounded-2xl border border-teal-200 bg-white p-4 shadow-sm sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-start gap-3">
@@ -1086,6 +1207,12 @@ export default function PetshopServicesPage() {
                         <Tag size={10} />
                         {item.category || item.meta.category}
                       </span>
+                      {Number(item.driftedOpenAppointmentsCount || 0) > 0 && (
+                        <span className="mt-1 ml-1 inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                          <AlertTriangle size={10} />
+                          {item.driftedOpenAppointmentsCount} p/ atualizar etapas
+                        </span>
+                      )}
                     </div>
                   </div>
 
@@ -1224,6 +1351,15 @@ export default function PetshopServicesPage() {
                               {item.serviceType === 'COMBO' && (
                                 <span className="rounded-md bg-purple-50 px-1.5 py-0.5 text-[10px] font-bold text-purple-700 border border-purple-200">
                                   Combo
+                                </span>
+                              )}
+                              {Number(item.driftedOpenAppointmentsCount || 0) > 0 && (
+                                <span
+                                  title="Existem agendamentos em aberto com etapas antigas deste serviço"
+                                  className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-900"
+                                >
+                                  <AlertTriangle size={10} />
+                                  {item.driftedOpenAppointmentsCount} agenda(s) p/ atualizar
                                 </span>
                               )}
                             </div>

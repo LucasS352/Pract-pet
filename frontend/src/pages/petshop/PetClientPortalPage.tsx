@@ -15,9 +15,11 @@ import {
   ExternalLink,
   Heart,
   Info,
+  LogOut,
   MapPin,
   Package,
   PawPrint,
+  Plus,
   RefreshCw,
   Scissors,
   Search,
@@ -35,6 +37,9 @@ import { api } from '@/lib/api';
 import { getFullUrl } from '@/lib/getFullUrl';
 import { stripServiceInternalTags } from './types';
 import { resolveAppointmentSteps, type StageHistoryEntry } from './types';
+import { PortalSelfServiceAuth } from './PortalSelfServiceAuth';
+import { PortalSlotPicker } from './PortalSlotPicker';
+import { getPortalAuthStorageKey, resolvePostBookingFeedback } from './portal-booking-utils';
 import { inputClass, labelClass, PetAvatar, PetHeroShowcase, primaryButton } from './ui';
 import './petshop.css';
 
@@ -154,13 +159,60 @@ export default function PetClientPortalPage() {
   const [clientRescheduleStartsAt, setClientRescheduleStartsAt] = useState('');
   const [clientRescheduleSaving, setClientRescheduleSaving] = useState(false);
 
+  const [showAddPet, setShowAddPet] = useState(false);
+  const [savingPet, setSavingPet] = useState(false);
+  const [newPetForm, setNewPetForm] = useState({
+    name: '',
+    species: 'dog',
+    breed: '',
+    size: 'small',
+    coatType: 'short',
+  });
+
   const previousStatusesRef = useRef<Record<string, string>>({});
-  const token = new URLSearchParams(window.location.hash.replace(/^#/, '')).get('token') || '';
+  const urlHashToken = new URLSearchParams(window.location.hash.replace(/^#/, '')).get('token') || '';
+  const [authToken, setAuthToken] = useState<string>(() => {
+    if (urlHashToken) return urlHashToken;
+    try {
+      return sessionStorage.getItem(getPortalAuthStorageKey(shopId)) || '';
+    } catch {
+      return '';
+    }
+  });
+  const token = authToken;
+
+  useEffect(() => {
+    if (urlHashToken && shopId) {
+      try {
+        sessionStorage.setItem(getPortalAuthStorageKey(shopId), urlHashToken);
+      } catch {}
+      setAuthToken(urlHashToken);
+    }
+  }, [urlHashToken, shopId]);
+
+  const handleAuthenticated = (nextToken: string) => {
+    try {
+      sessionStorage.setItem(getPortalAuthStorageKey(shopId), nextToken);
+    } catch {}
+    setAuthToken(nextToken);
+    setError('');
+  };
+
+  const handleLogoutSession = () => {
+    try {
+      sessionStorage.removeItem(getPortalAuthStorageKey(shopId));
+    } catch {}
+    if (window.location.hash) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+    setAuthToken('');
+    setData(null);
+    setError('');
+  };
 
   const load = useCallback(
     async (silent = false) => {
       if (!token) {
-        setError('Link de acesso incompleto.');
         return;
       }
       if (!silent) setRefreshing(true);
@@ -196,6 +248,14 @@ export default function PetClientPortalPage() {
           return current;
         });
       } catch (requestError: any) {
+        if (requestError.response?.status === 401) {
+          try {
+            sessionStorage.removeItem(getPortalAuthStorageKey(shopId));
+          } catch {}
+          setAuthToken('');
+          setData(null);
+          return;
+        }
         if (!silent) {
           setError(requestError.response?.data?.message || 'Não foi possível abrir sua área.');
         }
@@ -332,6 +392,16 @@ export default function PetClientPortalPage() {
       compiledNotes = compiledNotes ? `${compiledNotes}\n${transportNote}` : transportNote;
     }
 
+    const packageSelections: Record<string, string> = {};
+    if (activePackageForSelectedPet?.items?.length) {
+      form.serviceIds.forEach(svcId => {
+        const item = activePackageForSelectedPet.items.find(
+          (i: any) => i.serviceId === svcId && i.totalQty > i.usedQty,
+        );
+        if (item) packageSelections[svcId] = item.id;
+      });
+    }
+
     try {
       await api.post(
         `/petshop/public/${shopId}/appointments`,
@@ -340,6 +410,7 @@ export default function PetClientPortalPage() {
           serviceIds: form.serviceIds,
           startsAt: new Date(form.startsAt).toISOString(),
           notes: compiledNotes,
+          packageSelections: Object.keys(packageSelections).length > 0 ? packageSelections : undefined,
           transport: form.transport ? { enabled: true, mode: form.transportType, address: data.customer?.address || '' } : undefined,
         },
         { headers: { 'X-Pet-Portal-Token': token }, skipAuthRedirect: true } as any,
@@ -353,14 +424,34 @@ export default function PetClientPortalPage() {
     }
   };
 
-  const handleSelectDay = (offsetDays: number) => {
-    const d = new Date();
-    d.setDate(d.getDate() + offsetDays);
-    d.setHours(9, 0, 0, 0);
-    // Formata para YYYY-MM-DDTHH:mm
-    const tzOffset = d.getTimezoneOffset() * 60000;
-    const localISOTime = new Date(d.getTime() - tzOffset).toISOString().slice(0, 16);
-    setForm(prev => ({ ...prev, startsAt: localISOTime }));
+  const handleCreatePortalPet = async () => {
+    if (!newPetForm.name.trim()) {
+      toast.error('Informe o nome do pet.');
+      return;
+    }
+    setSavingPet(true);
+    try {
+      const { data: createdPet } = await api.post(
+        `/petshop/public/${shopId}/pets`,
+        {
+          name: newPetForm.name.trim(),
+          species: newPetForm.species,
+          breed: newPetForm.breed.trim() || undefined,
+          size: newPetForm.size,
+          coatType: newPetForm.coatType,
+        },
+        { headers: { 'X-Pet-Portal-Token': token }, skipAuthRedirect: true } as any,
+      );
+      toast.success(`${createdPet.name} adicionado com sucesso!`);
+      setShowAddPet(false);
+      setNewPetForm({ name: '', species: 'dog', breed: '', size: 'small', coatType: 'short' });
+      setForm(prev => ({ ...prev, petId: createdPet.id }));
+      await load(true);
+    } catch (err: any) {
+      toast.error(err.response?.data?.message || 'Não foi possível cadastrar o pet.');
+    } finally {
+      setSavingPet(false);
+    }
   };
 
   const handleClientCancelConfirm = async () => {
@@ -405,6 +496,10 @@ export default function PetClientPortalPage() {
       setClientRescheduleSaving(false);
     }
   };
+
+  if (!token) {
+    return <PortalSelfServiceAuth shopId={shopId || ''} onAuthenticated={handleAuthenticated} />;
+  }
 
   if (error && !data) {
     return (
@@ -473,7 +568,7 @@ export default function PetClientPortalPage() {
               onClick={() => void load(false)}
               disabled={refreshing}
               title="Atualizar dados"
-              className="flex min-h-9 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 text-xs font-semibold text-zinc-700 transition hover:bg-zinc-50"
+              className="flex min-h-9 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 text-xs font-semibold text-zinc-700 transition hover:bg-zinc-50 cursor-pointer"
             >
               <RefreshCw size={13} className={refreshing ? 'animate-spin text-teal-700' : ''} />
               <span className="hidden sm:inline">Atualizar</span>
@@ -482,6 +577,15 @@ export default function PetClientPortalPage() {
                   {formatTime(lastUpdated.toISOString())}
                 </span>
               )}
+            </button>
+            <button
+              type="button"
+              onClick={handleLogoutSession}
+              title="Entrar com outro WhatsApp"
+              className="flex min-h-9 items-center gap-1 rounded-xl border border-zinc-200 bg-white px-2.5 text-xs font-semibold text-zinc-600 transition hover:bg-zinc-50 cursor-pointer"
+            >
+              <LogOut size={13} />
+              <span className="hidden sm:inline">Sair</span>
             </button>
           </div>
         </div>
@@ -696,15 +800,24 @@ export default function PetClientPortalPage() {
         {/* 5. ABA 1: NOVO AGENDAMENTO (FOCO PRINCIPAL) */}
         {activeTab === 'schedule' && (
           <section aria-labelledby="schedule-heading">
+            {data.bookingConfig?.welcomeMessage && (
+              <div className="mb-4 rounded-2xl border border-teal-200 bg-teal-50/70 p-3.5 text-xs font-medium text-teal-950 flex items-start gap-2">
+                <Sparkles size={16} className="text-teal-700 shrink-0 mt-0.5" />
+                <span>{data.bookingConfig.welcomeMessage}</span>
+              </div>
+            )}
+
             {sent ? (
               <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-6 sm:p-8 text-center animate-in fade-in duration-200 max-w-xl mx-auto shadow-sm">
                 <div className="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-emerald-600 text-white shadow-sm mb-3">
                   <CheckCircle2 size={30} />
                 </div>
-                <h2 className="text-xl font-bold text-emerald-950">Solicitação Enviada com Sucesso!</h2>
+                <h2 className="text-xl font-bold text-emerald-950">
+                  {resolvePostBookingFeedback(data.bookingConfig?.autoConfirm).title}
+                </h2>
                 <p className="mt-2 text-sm text-emerald-800 leading-relaxed">
-                  Recebemos seu pedido de agendamento para <strong>{selectedPet?.name}</strong>. Nossa equipe irá
-                  confirmar a disponibilidade e você receberá uma notificação pelo WhatsApp!
+                  <strong>{selectedPet?.name}:</strong>{' '}
+                  {resolvePostBookingFeedback(data.bookingConfig?.autoConfirm).description}
                 </p>
 
                 <div className="mt-5 rounded-xl border border-emerald-200 bg-white p-4 text-left text-xs space-y-1.5 shadow-2xs">
@@ -747,7 +860,7 @@ export default function PetClientPortalPage() {
               <form onSubmit={submit} className="space-y-6">
                 {/* Passo 1: Seleção do Pet */}
                 <div className="rounded-2xl border border-zinc-200/90 bg-white p-4 sm:p-5 shadow-xs">
-                  <div className="flex items-center justify-between mb-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                     <div>
                       <h2 className="text-base font-bold text-zinc-900 flex items-center gap-2">
                         <span className="grid h-6 w-6 place-items-center rounded-full bg-teal-800 text-white text-xs font-extrabold">
@@ -759,7 +872,91 @@ export default function PetClientPortalPage() {
                         Selecione o animal para agendamento dos cuidados
                       </p>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowAddPet(v => !v)}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-bold text-teal-800 hover:bg-teal-100 cursor-pointer"
+                    >
+                      <Plus size={14} /> {showAddPet ? 'Fechar' : 'Adicionar pet'}
+                    </button>
                   </div>
+
+                  {showAddPet && (
+                    <div className="mb-4 rounded-2xl border border-teal-200 bg-teal-50/50 p-4 space-y-3">
+                      <p className="text-xs font-bold text-teal-950">Cadastrar outro pet na sua conta</p>
+                      <div className="grid gap-2.5 sm:grid-cols-3">
+                        <div>
+                          <label className={labelClass}>Nome do pet *</label>
+                          <input
+                            type="text"
+                            placeholder="Ex: Mel"
+                            value={newPetForm.name}
+                            onChange={e => setNewPetForm(p => ({ ...p, name: e.target.value }))}
+                            className={inputClass}
+                          />
+                        </div>
+                        <div>
+                          <label className={labelClass}>Espécie</label>
+                          <select
+                            value={newPetForm.species}
+                            onChange={e => setNewPetForm(p => ({ ...p, species: e.target.value }))}
+                            className={inputClass}
+                          >
+                            <option value="dog">Cachorro</option>
+                            <option value="cat">Gato</option>
+                            <option value="other">Outro</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className={labelClass}>Raça (opcional)</label>
+                          <input
+                            type="text"
+                            placeholder="Ex: Poodle, SRD"
+                            value={newPetForm.breed}
+                            onChange={e => setNewPetForm(p => ({ ...p, breed: e.target.value }))}
+                            className={inputClass}
+                          />
+                        </div>
+                        <div>
+                          <label className={labelClass}>Porte</label>
+                          <select
+                            value={newPetForm.size}
+                            onChange={e => setNewPetForm(p => ({ ...p, size: e.target.value }))}
+                            className={inputClass}
+                          >
+                            <option value="mini">Mini (até 5 kg)</option>
+                            <option value="small">Pequeno (5 a 10 kg)</option>
+                            <option value="medium">Médio (10 a 22 kg)</option>
+                            <option value="large">Grande (22 a 40 kg)</option>
+                            <option value="giant">Gigante (+40 kg)</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className={labelClass}>Pelagem</label>
+                          <select
+                            value={newPetForm.coatType}
+                            onChange={e => setNewPetForm(p => ({ ...p, coatType: e.target.value }))}
+                            className={inputClass}
+                          >
+                            <option value="short">Curta</option>
+                            <option value="long">Longa / Lisa</option>
+                            <option value="curly">Cacheada / Enrolada</option>
+                            <option value="double">Dupla / Subpelo</option>
+                          </select>
+                        </div>
+                        <div className="flex items-end">
+                          <button
+                            type="button"
+                            disabled={savingPet}
+                            onClick={() => void handleCreatePortalPet()}
+                            className={`${primaryButton} w-full`}
+                          >
+                            {savingPet ? 'Salvando...' : 'Salvar Pet'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
                     {data.customer.pets.map((pet: any) => {
@@ -950,56 +1147,25 @@ export default function PetClientPortalPage() {
                         <span className="grid h-6 w-6 place-items-center rounded-full bg-teal-800 text-white text-xs font-extrabold">
                           3
                         </span>
-                        Quando você prefere trazer o pet?
+                        Escolha a data e o horário disponível
                       </h2>
                       <p className="text-xs text-zinc-500 mt-0.5">
-                        Escolha uma data e horário sugeridos. Confirmaremos na sequência.
+                        Os horários abaixo são atualizados em tempo real de acordo com a agenda da loja.
                       </p>
                     </div>
                   </div>
 
-                  {/* Atalhos Rápidos de Dias */}
-                  <div className="flex flex-wrap gap-2 mb-3">
-                    <button
-                      type="button"
-                      onClick={() => handleSelectDay(0)}
-                      className="rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 transition cursor-pointer"
-                    >
-                      Hoje às 09:00
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSelectDay(1)}
-                      className="rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 transition cursor-pointer"
-                    >
-                      Amanhã às 09:00
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSelectDay(2)}
-                      className="rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 transition cursor-pointer"
-                    >
-                      Depois de amanhã
-                    </button>
-                  </div>
-
-                  <div className="max-w-md">
-                    <label className="block">
-                      <span className="text-xs font-semibold text-zinc-700 mb-1 block">
-                        Data e horário desejados *
-                      </span>
-                      <input
-                        required
-                        type="datetime-local"
-                        value={form.startsAt}
-                        onChange={e => setForm(prev => ({ ...prev, startsAt: e.target.value }))}
-                        className="w-full rounded-xl border border-zinc-300 bg-white px-3.5 py-2.5 text-sm font-medium text-zinc-900 focus:border-teal-700 focus:ring-2 focus:ring-teal-700/20 outline-none"
-                      />
-                    </label>
-                  </div>
+                  <PortalSlotPicker
+                    shopId={shopId || ''}
+                    durationMinutes={summaryEstimate.durationMinutes || 60}
+                    valueIso={form.startsAt}
+                    onChangeIso={iso => setForm(prev => ({ ...prev, startsAt: iso }))}
+                    bookingConfig={data.bookingConfig}
+                  />
                 </div>
 
                 {/* Passo 4: Táxi Dog (Transporte do Animal) */}
+                {data.bookingConfig?.allowTaxiDog !== false && (
                 <div className="rounded-2xl border border-amber-200/80 bg-amber-50/40 p-4 sm:p-5 shadow-xs">
                   <label className="flex items-start gap-3 cursor-pointer select-none">
                     <input
@@ -1063,6 +1229,7 @@ export default function PetClientPortalPage() {
                     </div>
                   )}
                 </div>
+                )}
 
                 {/* Passo 5: Observações do Pet */}
                 <div className="rounded-2xl border border-zinc-200/90 bg-white p-4 sm:p-5 shadow-xs">
@@ -1204,7 +1371,7 @@ export default function PetClientPortalPage() {
                               type="button"
                               onClick={() => {
                                 setClientRescheduleModal(appointment);
-                                setClientRescheduleStartsAt(new Date(appointment.startsAt).toISOString().slice(0, 16));
+                                setClientRescheduleStartsAt('');
                               }}
                               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-teal-200 bg-teal-50 text-[11px] font-bold text-teal-900 hover:bg-teal-100 transition cursor-pointer"
                               title="Reagendar horário"
@@ -1554,20 +1721,23 @@ export default function PetClientPortalPage() {
 
             <div className="py-4 space-y-3">
               <p className="text-xs text-zinc-600">
-                Selecione uma nova data e horário para <strong>{clientRescheduleModal.pet?.name}</strong>:
+                Selecione uma nova data e horário disponível para <strong>{clientRescheduleModal.pet?.name}</strong>:
               </p>
 
-              <div>
-                <label className="block text-xs font-bold text-zinc-800 mb-1">
-                  Nova data e horário:
-                </label>
-                <input
-                  type="datetime-local"
-                  value={clientRescheduleStartsAt}
-                  onChange={e => setClientRescheduleStartsAt(e.target.value)}
-                  className="w-full rounded-xl border border-teal-300 bg-white p-2.5 text-xs font-semibold text-zinc-800 outline-none focus:ring-2 focus:ring-teal-500 shadow-2xs"
-                />
-              </div>
+              <PortalSlotPicker
+                shopId={shopId || ''}
+                durationMinutes={
+                  Array.isArray(clientRescheduleModal.services)
+                    ? clientRescheduleModal.services.reduce(
+                        (sum: number, s: any) => sum + (Number(s.durationMinutes) || 0),
+                        0,
+                      ) || 60
+                    : 60
+                }
+                valueIso={clientRescheduleStartsAt}
+                onChangeIso={setClientRescheduleStartsAt}
+                bookingConfig={data?.bookingConfig}
+              />
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-100">

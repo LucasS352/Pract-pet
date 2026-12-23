@@ -404,6 +404,7 @@ export function EmployeeRuleEditorModal({
         stageKey: form.stageKey,
         serviceId: form.serviceId || null,
         operatorId: operator.id,
+        recalculatePending: true,
         size: form.size || 'all',
         kind: form.kind,
         value: normalizedVal,

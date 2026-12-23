@@ -39,6 +39,16 @@ function isNonStageEventEntry(h: any): boolean {
   return Boolean((h.kind && NON_STAGE_HISTORY_KINDS.has(String(h.kind))) || h.rescheduledFrom);
 }
 
+/** Estornar a comissão ou voltar o status não desfaz uma execução registrada. */
+export function hasExecutedServiceStage(appointment: any): boolean {
+  if ((appointment.commissions || []).some((c: any) => c.stageKey && c.stageKey !== 'service_added')) return true;
+  return (Array.isArray(appointment.stageHistory) ? appointment.stageHistory : []).some((entry: any) =>
+    !entry?.skipped && !isNonStageEventEntry(entry) &&
+    (['bathing', 'grooming', 'finishing', 'ready', 'delivered'].includes(entry?.status) ||
+      String(entry?.status || '').startsWith('custom_')),
+  );
+}
+
 export function stageKeyOf(stage: any): string {
   return typeof stage === 'string' ? stage : String(stage?.key || '');
 }

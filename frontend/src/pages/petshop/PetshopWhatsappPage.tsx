@@ -126,6 +126,7 @@ const TEMPLATE_VARIABLES = [
   { tag: '{saldo_pacote}', label: 'Saldo do Pacote', sample: '1' },
   { tag: '{validade_pacote}', label: 'Validade do Pacote', sample: '30/11' },
   { tag: '{dias_sem_vir}', label: 'Dias sem Agendar', sample: '15' },
+  { tag: '{link_portal}', label: 'Link Portal Cliente', sample: 'https://app.practpet.com.br/cliente-pet/...' },
 ];
 
 function getRuleTriggerBadge(rule: PetshopNotificationRule): string {

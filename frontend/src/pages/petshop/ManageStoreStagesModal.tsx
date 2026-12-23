@@ -16,10 +16,12 @@ import {
   ShieldCheck,
   Table2,
   Workflow,
+  AlertTriangle,
+  RefreshCw,
 } from 'lucide-react';
 import { api } from '@/lib/api';
 import { toast } from 'sonner';
-import { ALL_PETSHOP_STAGES, type PetService, type PetshopStageItem, normalizeStages } from './types';
+import { ALL_PETSHOP_STAGES, type PendingStageSyncResponse, type PetService, type PetshopStageItem, normalizeStages } from './types';
 import {
   formatCommissionRuleValue,
   summarizeCommissionRulesByStage,
@@ -60,6 +62,8 @@ export const ManageStoreStagesModal: React.FC<ManageStoreStagesModalProps> = ({
   const [applySource, setApplySource] = useState<ApplyCommissionSourcePayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [pendingSync, setPendingSync] = useState<PendingStageSyncResponse>({ totalPendingCount: 0, byService: [] });
+  const [syncingAll, setSyncingAll] = useState(false);
 
   // Estado para adicionar nova etapa customizada
   const [showAddForm, setShowAddForm] = useState(false);
@@ -99,27 +103,57 @@ export const ManageStoreStagesModal: React.FC<ManageStoreStagesModalProps> = ({
   const loadStages = useCallback(async () => {
     setLoading(true);
     try {
-      const [res, rulesRes, svcRes, opRes] = await Promise.all([
+      const [res, rulesRes, svcRes, opRes, pendingRes] = await Promise.all([
         api.get<PetshopStageItem[]>('/petshop/stages'),
         api.get<CommissionRuleRecord[]>('/petshop/commissions/rules'),
         api.get<PetService[]>('/petshop/services').catch(() => ({ data: [] })),
         api.get<CommissionOperatorRef[]>('/operators').catch(() => ({ data: [] })),
+        api
+          .get<PendingStageSyncResponse>('/petshop/stages/pending-sync'),
       ]);
       const fetchedRules = Array.isArray(rulesRes.data) ? rulesRes.data : [];
       syncCommissionState(fetchedRules);
       setServicesList(Array.isArray(svcRes.data) ? svcRes.data : []);
       setOperatorsList(Array.isArray(opRes.data) ? opRes.data : []);
+      setPendingSync(pendingRes.data || { totalPendingCount: 0, byService: [] });
       if (Array.isArray(res.data) && res.data.length > 0) {
         setStages(normalizeStages(res.data));
       } else {
         setStages(normalizeStages([]));
       }
     } catch {
-      setStages(normalizeStages([]));
+      toast.error('Não foi possível carregar as etapas e suas pendências. Tente novamente.');
     } finally {
       setLoading(false);
     }
   }, [syncCommissionState]);
+
+  const handleSyncAllPending = async () => {
+    if (syncingAll) return;
+    setSyncingAll(true);
+    try {
+      const res = await api.post<{ updatedCount: number; updatedServicesCount: number }>(
+        '/petshop/stages/sync-all',
+        {},
+      );
+      const updatedCount = Number(res.data?.updatedCount || 0);
+      if (updatedCount > 0) {
+        toast.success(
+          `${updatedCount} agendamento(s) em aberto atualizado(s) com as etapas atuais dos serviços!`,
+        );
+      } else {
+        toast.info('Todos os agendamentos em aberto já estão sincronizados.');
+      }
+      const pendingRes = await api
+        .get<PendingStageSyncResponse>('/petshop/stages/pending-sync');
+      setPendingSync(pendingRes.data || { totalPendingCount: 0, byService: [] });
+      onUpdated?.();
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Não foi possível atualizar os agendamentos.');
+    } finally {
+      setSyncingAll(false);
+    }
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -315,6 +349,52 @@ export const ManageStoreStagesModal: React.FC<ManageStoreStagesModalProps> = ({
 
         {/* Corpo com scroll */}
         <div className="p-6 overflow-y-auto space-y-4 flex-1">
+          {pendingSync.totalPendingCount > 0 && (
+            <div className="rounded-xl border-2 border-amber-300 bg-amber-50 p-4 space-y-3 shadow-xs">
+              <div className="flex items-start gap-2.5">
+                <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-100 text-amber-800 border border-amber-200">
+                  <AlertTriangle size={17} />
+                </div>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="text-sm font-bold text-amber-950">
+                    {pendingSync.totalPendingCount} agendamento(s) em aberto com etapas desatualizadas
+                  </p>
+                  <p className="text-xs text-amber-900">
+                    Esses agendamentos foram marcados antes de você alterar o fluxo do serviço e ainda carregam etapas antigas (o que pode impedir etapas e comissões novas). Atendimentos já iniciados ou concluídos não são alterados.
+                  </p>
+                </div>
+              </div>
+
+              {pendingSync.byService.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {pendingSync.byService.map(item => (
+                    <span
+                      key={item.serviceId}
+                      className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-amber-950"
+                    >
+                      <span>{item.serviceName}</span>
+                      <strong className="text-amber-700">({item.pendingCount})</strong>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end">
+                <button
+                  type="button"
+                  onClick={() => void handleSyncAllPending()}
+                  disabled={syncingAll}
+                  className="inline-flex items-center gap-2 rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-amber-700 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw size={14} className={syncingAll ? 'animate-spin' : ''} />
+                  {syncingAll
+                    ? 'Atualizando agendamentos...'
+                    : `Atualizar todos os agendamentos agora (${pendingSync.totalPendingCount})`}
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Alerta Informativo */}
           <div className="rounded-xl border border-teal-200/80 bg-teal-50/60 p-3.5 flex items-start gap-2.5">
             <Info size={18} className="text-teal-700 shrink-0 mt-0.5" />

@@ -1055,6 +1055,11 @@ export default function PetshopDashboardPage() {
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
+                      {item.source === 'client_portal' && (
+                        <span className="text-[9px] font-bold text-teal-800 bg-teal-50 border border-teal-200 px-1.5 py-0.5 rounded-md">
+                          Online
+                        </span>
+                      )}
                       <span className="text-[9px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-md">
                         Aguardando confirmação
                       </span>

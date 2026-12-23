@@ -38,3 +38,13 @@ Esta versão adiciona tabelas e campos para pacotes e comissões. Antes de atend
 No computador e celular, confira login/PIN, agenda, check-in, foto, portal do tutor, pacote puro, pacote com extra e recebimento dividido. Confirme autoria do colaborador e bloqueio de segunda cobrança. Verifique Gerado = Pendente + Aprovado + Pago, além da exportação CSV. PIX e cartões no modal são registros manuais; não são integração bancária automática.
 
 Use dados de teste identificados. Nenhum dado QA, foto, banco ou credencial local acompanha o Git. Os testes locais não substituem validação de HTTPS, domínio, permissões de câmera/download e rede no aparelho real.
+
+## Atualização do Muse no Portainer
+
+1. Na stack existente, mantenha os volumes, as credenciais e o nome da stack. Confira a branch `main` e o arquivo `docker-compose.production.yml`. Esta atualização do Muse não altera os schemas Prisma.
+2. Configure `PUBLIC_APP_URL` com a origem HTTPS da loja, sem `/api`, e `MCP_SERVER_ENABLED=true`. O proxy que encerra o TLS deve sobrescrever `X-Forwarded-Proto` com o protocolo recebido e encaminhar o cabeçalho de autorização. Restrinja o acesso externo às portas internas do proxy. O conector externo do Muse funciona sem Gemini e Evolution.
+3. Atualize a stack pelo Git e reconstrua backend e frontend. Confira a revisão implantada e a resposta de `GET /api/health` pelo domínio público. Um POST sem credencial para `/api/mcp` deve retornar 401. Se retornar 403, confira o encaminhamento HTTPS e a configuração do servidor MCP.
+4. No Sys-Init, habilite WhatsApp IA e MCP nos módulos da empresa. Em Integrações, abra o painel do Muse, salve a configuração ativa e gere uma credencial por loja. Tokens antigos sem validade precisam ser renovados. Guarde a credencial de 90 dias em local seguro. A rotação invalida a anterior.
+5. Configure o Muse com a URL HTTPS exibida no painel, transporte Streamable HTTP e autenticação Bearer. Teste primeiro apenas consultas, confira a empresa e compare a agenda do dia com o sistema. Libere alterações somente após validar a confirmação na conversa. Nunca entregue o PIN do Sys-Init ao cliente ou ao Muse.
+
+O limite por credencial e as confirmações de uso único ficam na memória do processo. Mantenha uma réplica do backend para esse fluxo. Se uma alteração demorar e o resultado ficar incerto, confira o registro antes de repetir. Para interromper o acesso de uma empresa, revogue a credencial no painel.

@@ -1092,6 +1092,9 @@ export class PetshopWhatsappService implements OnModuleInit, OnModuleDestroy {
         });
         if (existing) continue;
 
+        const portalUrl = rule.messageTemplate.includes('{link_portal}') && shopMeta.tvPublicId
+          ? await this.ensureCustomerPortalLink(prisma, appointment.customerId, shopMeta.tvPublicId).catch(() => '')
+          : '';
         const templateContent = this.renderTemplate(rule.messageTemplate, {
           nome_tutor: appointment.customer.name.split(' ')[0] || appointment.customer.name,
           nome_pet: appointment.pet?.name || 'Pet',
@@ -1100,7 +1103,7 @@ export class PetshopWhatsappService implements OnModuleInit, OnModuleDestroy {
           hora,
           nome_loja: shopMeta.shopName,
           endereco: shopMeta.address,
-          link_portal: '',
+          link_portal: portalUrl,
         });
         const messageContent = taxiNotificationText(triggerType, parseAppointmentTransport(appointment.checkInNotes), {
           tutor: appointment.customer.name.split(' ')[0] || appointment.customer.name,

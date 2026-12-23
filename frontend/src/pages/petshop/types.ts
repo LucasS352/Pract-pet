@@ -148,7 +148,20 @@ export type PetService = {
   _count?: { appointmentItems?: number; includedInCombos?: number };
   scheduledOpenAppointmentsCount?: number;
   protectedAppointmentsCount?: number;
+  driftedOpenAppointmentsCount?: number;
 };
+
+export interface PendingStageSyncServiceItem {
+  serviceId: string;
+  serviceName: string;
+  pendingCount: number;
+  currentStages?: Array<{ key: string; label?: string } | string>;
+}
+
+export interface PendingStageSyncResponse {
+  totalPendingCount: number;
+  byService: PendingStageSyncServiceItem[];
+}
 
 export type PetshopStageKey = string;
 
@@ -498,6 +511,7 @@ export type Appointment = {
   startsAt: string;
   endsAt: string;
   status: string;
+  source?: string | null;
   notes?: string | null;
   checkInNotes?: string | null;
   transport?: PetTransportInfo | null;

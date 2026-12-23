@@ -242,6 +242,7 @@ function App() {
         <Route path="/vitrine/:tvPublicId" element={<VitrineTvPage />} />
         <Route path="/v/:tvPublicId" element={<VitrineTvPage />} />
         <Route path="/cliente-pet/:shopId" element={<PetClientPortalPage />} />
+        <Route path="/agendar/:shopId" element={<PetClientPortalPage />} />
 
         {/* PDV — rota raiz protegida */}
         <Route

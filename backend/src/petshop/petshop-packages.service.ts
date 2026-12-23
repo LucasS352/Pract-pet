@@ -590,9 +590,9 @@ export class PetshopPackagesService {
     petId?: string;
     status?: string;
     search?: string;
-  }) {
+  }, readOnly = false) {
     const prisma = await this.prisma();
-    await this.expireOverdueContracts(prisma);
+    if (!readOnly) await this.expireOverdueContracts(prisma);
 
     const where: any = {};
     if (filters?.customerId) where.customerId = filters.customerId;
@@ -636,7 +636,7 @@ export class PetshopPackagesService {
             service: { select: { id: true, name: true, color: true, durationMinutes: true } },
           },
         },
-        ledgerEvents: {
+        ledgerEvents: readOnly ? false : {
           orderBy: { createdAt: 'desc' },
           take: 25,
           include: {
@@ -647,9 +647,12 @@ export class PetshopPackagesService {
         },
       },
       orderBy: { createdAt: 'desc' },
-      take: 250,
+      take: readOnly ? undefined : 250,
     });
-    return rows.map((r: any) => this.enrichContractTransport(r));
+    const now = new Date();
+    return rows.map((r: any) => readOnly
+      ? (r.status === 'active' && r.expiresAt && r.expiresAt < now ? { ...r, status: 'expired' } : r)
+      : this.enrichContractTransport(r));
   }
 
   async getContractById(id: string) {

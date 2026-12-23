@@ -1,6 +1,7 @@
 import { ReceptionRegistrationModal } from './ReceptionRegistrationModal';
+import { PortalBookingConfigModal } from './PortalBookingConfigModal';
 import { FormEvent, useEffect, useState } from 'react';
-import { Bell, BellOff, MapPin, MessageCircle, PackageCheck, PawPrint, Pencil, Phone, Plus, Search, Users, X } from 'lucide-react';
+import { Bell, BellOff, Globe, Link2, MapPin, MessageCircle, PackageCheck, PawPrint, Pencil, Phone, Plus, Search, Users, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '@/lib/api';
 import { getFullUrl } from '@/lib/getFullUrl';
@@ -32,6 +33,26 @@ export default function PetshopTutorsPage() {
   const [editingTutor, setEditingTutor] = useState<Tutor | null>(null);
   const [mobileFilter, setMobileFilter] = useState<'all' | 'package' | 'optin'>('all');
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const [openPortalConfig, setOpenPortalConfig] = useState(false);
+  const [portalLinkLoadingId, setPortalLinkLoadingId] = useState<string | null>(null);
+
+  const handleCopyTutorPortalLink = async (tutor: Tutor) => {
+    setPortalLinkLoadingId(tutor.id);
+    try {
+      const { data } = await api.post<{ path: string }>(`/petshop/tutors/${tutor.id}/portal-link`);
+      const fullUrl = `${window.location.origin}${data.path}`;
+      try {
+        await navigator.clipboard.writeText(fullUrl);
+        toast.success(`Link pessoal do portal de ${tutor.name} copiado!`);
+      } catch {
+        window.prompt(`Copie o link pessoal de ${tutor.name}:`, fullUrl);
+      }
+    } catch (err: any) {
+      toast.error(err.response?.data?.message || 'Não foi possível gerar o link do portal.');
+    } finally {
+      setPortalLinkLoadingId(null);
+    }
+  };
 
   const handleOpenNew = () => {
     setEditingTutor(null);
@@ -165,14 +186,24 @@ export default function PetshopTutorsPage() {
         </div>
       </div>
 
-      <button
-        type="button"
-        onClick={handleOpenNew}
-        className="flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#0d6e5a] px-4 text-sm font-semibold text-white shadow-xs"
-      >
-        <Plus size={16} strokeWidth={2.5} />
-        Novo tutor
-      </button>
+      <div className="grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          onClick={handleOpenNew}
+          className="flex h-11 w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[#0d6e5a] px-3 text-xs font-semibold text-white shadow-xs"
+        >
+          <Plus size={15} strokeWidth={2.5} />
+          Novo tutor
+        </button>
+        <button
+          type="button"
+          onClick={() => setOpenPortalConfig(true)}
+          className="flex h-11 w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-[#0d6e5a]/30 bg-white px-3 text-xs font-semibold text-[#0d6e5a] shadow-xs"
+        >
+          <Globe size={15} />
+          Link Online
+        </button>
+      </div>
 
       {/* Filtros em pílulas + lupa */}
       <div className="flex items-center gap-2">
@@ -287,7 +318,16 @@ export default function PetshopTutorsPage() {
                 </p>
               )}
 
-              <div className="flex items-center justify-end gap-2 pt-0.5">
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
+                <button
+                  type="button"
+                  disabled={portalLinkLoadingId === tutor.id}
+                  onClick={() => void handleCopyTutorPortalLink(tutor)}
+                  className="inline-flex min-h-[34px] cursor-pointer items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1.5 text-xs font-semibold text-teal-800 disabled:opacity-50"
+                >
+                  <Link2 size={13} />
+                  {portalLinkLoadingId === tutor.id ? 'Gerando...' : 'Link Portal'}
+                </button>
                 <button
                   type="button"
                   onClick={() => handleOpenEdit(tutor)}
@@ -316,7 +356,27 @@ export default function PetshopTutorsPage() {
     {/* VISÃO DESKTOP                                                         */}
     {/* ===================================================================== */}
     <div className="hidden md:block">
-    <PageHeader eyebrow="Relacionamento" title="Tutores" description="Responsáveis e contatos dos pets." action={<button className={primaryButton} onClick={handleOpenNew}><Plus aria-hidden="true" className="mr-1.5 inline" size={17} />Novo tutor</button>} />
+    <PageHeader
+      eyebrow="Relacionamento"
+      title="Tutores"
+      description="Responsáveis e contatos dos pets."
+      action={
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            className={`${secondaryButton} flex items-center gap-1.5`}
+            onClick={() => setOpenPortalConfig(true)}
+          >
+            <Globe aria-hidden="true" size={16} />
+            Agendamento Online
+          </button>
+          <button className={primaryButton} onClick={handleOpenNew}>
+            <Plus aria-hidden="true" className="mr-1.5 inline" size={17} />
+            Novo tutor
+          </button>
+        </div>
+      }
+    />
 
     <div className="mb-5 max-w-xl"><SearchField value={search} onChange={setSearch} label="Buscar tutores" placeholder="Buscar por nome, telefone ou CPF" /></div>
 
@@ -352,6 +412,16 @@ export default function PetshopTutorsPage() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            disabled={portalLinkLoadingId === tutor.id}
+            onClick={() => void handleCopyTutorPortalLink(tutor)}
+            className={`${secondaryButton} flex items-center justify-center gap-1.5 whitespace-nowrap px-3 text-xs border-teal-200 text-teal-800 hover:bg-teal-50 disabled:opacity-50`}
+            title="Gerar e copiar link direto para a área exclusiva deste tutor"
+          >
+            <Link2 aria-hidden="true" size={14} />
+            <span>{portalLinkLoadingId === tutor.id ? 'Gerando...' : 'Link Portal'}</span>
+          </button>
+          <button
+            type="button"
             onClick={() => handleOpenEdit(tutor)}
             className={`${secondaryButton} flex items-center justify-center gap-1.5 whitespace-nowrap px-3 text-xs`}
             title="Editar dados e contatos do tutor"
@@ -366,6 +436,7 @@ export default function PetshopTutorsPage() {
     </div>
 
     {open && !editingTutor && <ReceptionRegistrationModal onClose={() => setOpen(false)} onSaved={() => { setOpen(false); void load(false); }} />}
+    <PortalBookingConfigModal open={openPortalConfig} onClose={() => setOpenPortalConfig(false)} />
     {open && editingTutor && <Modal title="Editar tutor" onClose={() => { setOpen(false); setEditingTutor(null); }} maxWidth="sm:max-w-2xl">
       <form onSubmit={submit} className="grid gap-4 sm:grid-cols-2">
         {/* 1. Imagem / Foto do tutor no topo */}

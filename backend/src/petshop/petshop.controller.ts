@@ -43,6 +43,8 @@ export class PetshopController {
   @Post('tutors') createTutor(@Body() body: any) { return this.petshop.createTutor(body); }
   @Patch('tutors/:id') updateTutor(@Param('id') id: string, @Body() body: any) { return this.petshop.updateTutor(id, body); }
   @Post('tutors/:id/portal-link') createPortalLink(@Param('id') id: string, @Body() body?: any) { return this.petshop.createPortalLink(id, Boolean(body?.rotate)); }
+  @Get('portal-config') getPortalConfig() { return this.petshop.getPortalConfig(); }
+  @Put('portal-config') updatePortalConfig(@Body() body: any) { return this.petshop.updatePortalConfig(body); }
 
   @Get('pets') listPets(@Query('search') search?: string, @Query('customerId') customerId?: string) { return this.petshop.listPets(search, customerId); }
   @Get('pets/:id') getPet(@Param('id') id: string) { return this.petshop.getPet(id); }
@@ -58,6 +60,8 @@ export class PetshopController {
   @Put('taxi-default-fee') updateTaxiDefaultFee(@Body('fee') fee: unknown, @Req() req: any) { return this.petshop.updateTaxiDefaultFee(fee, req); }
   @Get('stages') getStages() { return this.petshop.getTenantStages(); }
   @Put('stages') updateStages(@Body() body: any, @Req() req: any) { return this.petshop.updateTenantStages(body, req); }
+  @Get('stages/pending-sync') getPendingStagesSync() { return this.petshop.getPendingStagesSync(); }
+  @Post('stages/sync-all') syncAllPendingStages(@Body() body: any, @Req() req: any) { return this.petshop.syncAllPendingServiceStages(body, req); }
   @Get('services/:id') getService(@Param('id') id: string) { return this.petshop.getService(id); }
   @Get('services/:id/calculate-price') calculateServicePrice(@Param('id') id: string, @Query() query: any) { return this.petshop.calculateServicePrice(id, query); }
   @Post('services') createService(@Body() body: any) { return this.petshop.createService(body); }

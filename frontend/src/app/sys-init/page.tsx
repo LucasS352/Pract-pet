@@ -10,11 +10,12 @@ import {
   Settings, ToggleLeft, ToggleRight, AlertTriangle, Upload, X, Terminal,
   ChevronDown, ChevronRight, Trash2, DollarSign, Users, Plus, Phone, FileText,
   Clock, CreditCard, History, Info, Copy, Check, Edit2, LockKeyhole, Sparkles, UserPlus,
-  Activity, CalendarDays, LayoutGrid
+  Activity, CalendarDays, LayoutGrid, Bot
 } from "lucide-react";
 import { exportTelemetry, clearTelemetry } from "@/lib/telemetry";
 import { db } from "@/lib/db";
 import { TenantBillingCalendar } from "@/components/TenantBillingCalendar";
+import { WhatsappMcpPanel } from "@/components/WhatsappMcpPanel";
 const ImageOptimizationPanel = lazy(() => import("@/components/ImageOptimizationPanel"));
 
 
@@ -62,6 +63,7 @@ const MODULE_BADGES: Record<string, { label: string; color: string }> = {
   restaurante:    { label: 'Restaurante', color: 'bg-orange-500/20 text-orange-300 border-orange-500/30' },
   petshop:        { label: 'Pet Shop', color: 'bg-teal-500/20 text-teal-300 border-teal-500/30' },
   petshopVacinas: { label: 'Vacinas',  color: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30' },
+  whatsappAi:     { label: 'WhatsApp IA / MCP', color: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30' },
 };
 
 function ModuleBadges({ modulosRaw }: { modulosRaw: any }) {
@@ -2074,6 +2076,7 @@ export default function SysInitPage() {
                       { id: 'pdv', title: 'PDV Caixa', desc: 'Desative para clientes que utilizam somente o Pet Shop.', badge: MODULE_BADGES.estoque },
                       { id: 'petshop', title: '🐾 Gestão Pet Shop', desc: 'Ativa o ambiente exclusivo de tutores, pets, serviços e agenda. O PDV atual permanece preservado.', badge: MODULE_BADGES.petshop },
                       { id: 'petshopVacinas', title: '💉 Carteirinha & Controle de Vacinas', desc: 'Ativa controle sanitário de vacinas, doses atrasadas e vencimentos dos pets. Desative para estabelecimentos exclusivos de banho e tosa.', badge: MODULE_BADGES.petshopVacinas },
+                      { id: 'whatsappAi', title: '🤖 WhatsApp IA & Servidor MCP (Muse)', desc: 'Ativa assistente gerencial do dono (Evolution API + Gemini) e endpoint MCP com agenda, pacotes, histórico, comissões e PDV.', badge: MODULE_BADGES.whatsappAi },
                     ].map(item => (
                       <div key={item.id} className="flex items-center justify-between p-4 bg-zinc-950 border border-zinc-800 rounded-xl hover:border-zinc-700 transition">
                         <div className="flex items-center gap-3">
@@ -2259,12 +2262,42 @@ export default function SysInitPage() {
                             <div className="w-14 h-14 bg-red-600 rounded-xl flex items-center justify-center font-bold text-white shadow-lg group-hover:scale-105 transition-transform">iFood</div>
                             <div><h3 className="font-bold text-white">Integração iFood</h3><p className="text-xs text-zinc-400 mt-1">Conectar ao portal do parceiro</p></div>
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedIntegration('whatsapp')}
+                            className="bg-zinc-950 border border-zinc-800 hover:border-emerald-500/50 rounded-2xl p-5 flex items-center gap-4 transition-colors group text-left"
+                          >
+                            <div className="w-14 h-14 bg-emerald-600 rounded-xl flex items-center justify-center font-bold text-white shadow-lg group-hover:scale-105 transition-transform">
+                              <Bot size={26} />
+                            </div>
+                            <div>
+                              <h3 className="font-bold text-white flex items-center gap-2">
+                                WhatsApp IA & MCP (Muse)
+                                <span className={`text-[10px] px-1.5 py-0.5 rounded font-semibold ${
+                                  modulos.whatsappAi === true
+                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                                    : 'bg-zinc-800 text-zinc-400'
+                                }`}>
+                                  {modulos.whatsappAi === true ? 'Ativo' : 'Módulo OFF'}
+                                </span>
+                              </h3>
+                              <p className="text-xs text-zinc-400 mt-1">Evolution QR, Simulador Gemini & Token MCP do Dono</p>
+                            </div>
+                          </button>
                           <div className="bg-zinc-950/50 border border-zinc-800/50 rounded-2xl p-5 flex items-center gap-4 opacity-50 cursor-not-allowed">
                             <div className="w-14 h-14 bg-orange-500 rounded-xl flex items-center justify-center font-bold text-white shadow-lg">Rappi</div>
                             <div><h3 className="font-bold text-white">Integração Rappi</h3><p className="text-xs text-zinc-400 mt-1">Em breve</p></div>
                           </div>
                         </div>
                       </>
+                    ) : selectedIntegration === 'whatsapp' && editingTenant ? (
+                      <WhatsappMcpPanel
+                        key={editingTenant.id}
+                        pin={pinDigits.join('')}
+                        tenant={editingTenant}
+                        onBack={() => setSelectedIntegration(null)}
+                        onOpenModules={() => { setSelectedIntegration(null); setEditTab('modulos'); }}
+                      />
                     ) : selectedIntegration === 'ifood' ? (
                       <div className="bg-zinc-950 border border-zinc-800 rounded-2xl p-5">
                         <div className="flex items-center gap-4 mb-4">

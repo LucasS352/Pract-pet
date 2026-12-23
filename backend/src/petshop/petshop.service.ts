@@ -21,11 +21,18 @@ import {
   syncTutorUpdatesToOpenRecordsInTx,
 } from './petshop-record-sync.helper';
 import { parseTaxiDefaultFee, readTaxiDefaultFee, TAXI_DEFAULT_FEE_SETTINGS_ID } from './taxi-default-fee';
+import {
+  PORTAL_CONFIG_SETTINGS_ID,
+  hydratePortalConfig,
+  sanitizePortalConfig,
+  serializePortalConfig,
+} from './petshop-portal-config.helper';
 import { addonSettingsId, parseAddonSettings, validateAddonSettings } from './service-addon-settings';
 import { recordAddedServiceCommissions } from '../sales/petshop-checkout';
 import {
   buildPastSessionStageHistory,
   enrichAppointmentHistory,
+  hasExecutedServiceStage,
   preserveActiveIntermediateStage,
   resolveChosenServicesStages,
   resolvePrimaryStageOperatorId,
@@ -966,7 +973,7 @@ export class PetshopService {
     return { success: true };
   }
 
-  async listTutors(search?: string) {
+  async listTutors(search?: string, complete = false) {
     const prisma = await this.prisma();
     const query = String(search ?? '').trim();
     return prisma.customer.findMany({
@@ -980,7 +987,7 @@ export class PetshopService {
         },
       },
       orderBy: { name: 'asc' },
-      take: 200,
+      take: complete ? undefined : 200,
     });
   }
 
@@ -1167,10 +1174,9 @@ export class PetshopService {
     const { tenantId } = this.tenantContext.get();
     const [customer, tenant] = await Promise.all([
       prisma.customer.findUnique({ where: { id: customerId }, select: { id: true, name: true, phone: true } }),
-      this.heart.tenant.findUnique({ where: { id: tenantId }, select: { tvPublicId: true, nomeFantasia: true, name: true } }),
+      this.ensureTenantPublicId(tenantId),
     ]);
     if (!customer) throw new NotFoundException('Tutor não encontrado.');
-    if (!tenant?.tvPublicId) throw new BadRequestException('Identificador público da empresa não configurado. Abra as configurações da empresa e tente novamente.');
 
     const token = randomBytes(32).toString('base64url');
     const tokenHash = createHash('sha256').update(token).digest('hex');
@@ -1187,7 +1193,67 @@ export class PetshopService {
     };
   }
 
-  async listPets(search?: string, customerId?: string) {
+  private async ensureTenantPublicId(tenantId: string, readOnly = false) {
+    const tenant = await this.heart.tenant.findUnique({
+      where: { id: tenantId },
+      select: { id: true, tvPublicId: true, nomeFantasia: true, name: true },
+    });
+    if (!tenant) throw new NotFoundException('Empresa não encontrada.');
+    if (readOnly || tenant.tvPublicId) return tenant;
+
+    const generated = randomBytes(5).toString('hex').toUpperCase().slice(0, 8);
+    return this.heart.tenant.update({
+      where: { id: tenantId },
+      data: { tvPublicId: generated },
+      select: { id: true, tvPublicId: true, nomeFantasia: true, name: true },
+    });
+  }
+
+  async getPortalConfig(readOnly = false) {
+    const prisma = await this.prisma();
+    const { tenantId } = this.tenantContext.get();
+    const [tenant, row] = await Promise.all([
+      this.ensureTenantPublicId(tenantId, readOnly),
+      prisma.tenantSettings.findUnique({ where: { id: PORTAL_CONFIG_SETTINGS_ID } }),
+    ]);
+    const { configured, config } = hydratePortalConfig(row);
+    const appUrl = (process.env.PUBLIC_APP_URL || '').trim().replace(/\/+$/, '');
+    const publicBookingPath = tenant.tvPublicId ? `/agendar/${tenant.tvPublicId}` : null;
+    return {
+      configured,
+      ...config,
+      tvPublicId: tenant.tvPublicId,
+      shopName: tenant.nomeFantasia || tenant.name,
+      publicBookingPath,
+      publicBookingUrl: appUrl && publicBookingPath ? `${appUrl}${publicBookingPath}` : null,
+    };
+  }
+
+  async updatePortalConfig(body: any) {
+    const prisma = await this.prisma();
+    const { tenantId } = this.tenantContext.get();
+    const currentRow = await prisma.tenantSettings.findUnique({ where: { id: PORTAL_CONFIG_SETTINGS_ID } });
+    const { config: currentConfig } = hydratePortalConfig(currentRow);
+    const merged = sanitizePortalConfig({ ...currentConfig, ...(body || {}) });
+    await prisma.tenantSettings.upsert({
+      where: { id: PORTAL_CONFIG_SETTINGS_ID },
+      update: { paymentMethodsConfig: serializePortalConfig(merged) as any },
+      create: { id: PORTAL_CONFIG_SETTINGS_ID, paymentMethodsConfig: serializePortalConfig(merged) as any },
+    });
+    const tenant = await this.ensureTenantPublicId(tenantId);
+    const appUrl = (process.env.PUBLIC_APP_URL || '').trim().replace(/\/+$/, '');
+    const publicBookingPath = `/agendar/${tenant.tvPublicId}`;
+    return {
+      configured: true,
+      ...merged,
+      tvPublicId: tenant.tvPublicId,
+      shopName: tenant.nomeFantasia || tenant.name,
+      publicBookingPath,
+      publicBookingUrl: appUrl ? `${appUrl}${publicBookingPath}` : null,
+    };
+  }
+
+  async listPets(search?: string, customerId?: string, complete = false) {
     const prisma = await this.prisma();
     const query = String(search ?? '').trim();
     return prisma.pet.findMany({
@@ -1207,7 +1273,7 @@ export class PetshopService {
         _count: { select: { appointments: true } },
       },
       orderBy: { name: 'asc' },
-      take: 300,
+      take: complete ? undefined : 300,
     });
   }
 
@@ -1368,6 +1434,124 @@ export class PetshopService {
     return { success: true };
   }
 
+  private stageKeysSignature(list: any): string {
+    if (!Array.isArray(list) || list.length === 0) return '';
+    return JSON.stringify(
+      list.map((st: any) =>
+        typeof st === 'string'
+          ? { key: st.trim().toLowerCase(), label: '' }
+          : {
+              key: String(st?.key || '').trim().toLowerCase(),
+              label: String(st?.label || '').trim(),
+            },
+      ),
+    );
+  }
+
+  private async collectOpenDriftedAppointments(client: any, filterServiceId?: string) {
+    if (typeof client?.petAppointment?.findMany !== 'function') {
+      return {
+        pendingAppointments: [] as Array<{
+          appointment: any;
+          resolvedStages: any[];
+          serviceIds: string[];
+          serviceNames: string[];
+        }>,
+        driftedCountByServiceId: new Map<string, number>(),
+        byService: [] as Array<{ serviceId: string; serviceName: string; pendingCount: number; currentStages: string[] }>,
+      };
+    }
+
+    const openStatuses = ['requested', 'scheduled', 'confirmed', 'checked_in'];
+    const appointments = await client.petAppointment.findMany({
+      where: {
+        status: { in: openStatuses },
+        ...(filterServiceId ? { services: { some: { serviceId: filterServiceId, comboParentId: null } } } : {}),
+      },
+      include: {
+        services: {
+          include: {
+            service: {
+              select: { id: true, name: true, category: true, customStages: true },
+            },
+          },
+        },
+        commissions: {
+          select: { id: true, stageKey: true },
+        },
+      },
+      orderBy: { startsAt: 'asc' },
+    });
+
+    const pendingAppointments: Array<{
+      appointment: any;
+      resolvedStages: any[];
+      serviceIds: string[];
+      serviceNames: string[];
+    }> = [];
+    const driftedCountByServiceId = new Map<string, number>();
+    const serviceMetaMap = new Map<string, { serviceName: string; currentStages: string[] }>();
+
+    for (const apt of appointments) {
+      if (!openStatuses.includes(apt.status)) continue;
+      const hasExecutedTrackedStage = hasExecutedServiceStage(apt);
+      if (hasExecutedTrackedStage) continue;
+
+      const topLevelEntries = (apt.services || []).filter(
+        (s: any) => !s.comboParentId && s.serviceId !== PACKAGE_UPGRADE_SERVICE_ID,
+      );
+      if (topLevelEntries.length === 0) continue;
+
+      const topLevelServices = topLevelEntries.map((s: any) => s.service || { name: s.nameSnapshot });
+      const resolvedStages = resolveChosenServicesStages(topLevelServices, this.pricing);
+      if (this.stageKeysSignature(apt.customStages) === this.stageKeysSignature(resolvedStages)) {
+        continue;
+      }
+
+      const uniqueServiceIds: string[] = [];
+      const uniqueServiceNames: string[] = [];
+      for (const entry of topLevelEntries) {
+        const sid = entry.serviceId;
+        const sname = entry.service?.name || entry.nameSnapshot || 'Serviço';
+        if (sid && !uniqueServiceIds.includes(sid)) {
+          uniqueServiceIds.push(sid);
+          uniqueServiceNames.push(sname);
+          driftedCountByServiceId.set(sid, (driftedCountByServiceId.get(sid) || 0) + 1);
+          if (!serviceMetaMap.has(sid)) {
+            const rawCatalog = Array.isArray(entry.service?.customStages) && entry.service.customStages.length
+              ? entry.service.customStages
+              : this.pricing.suggestStages(sname, entry.service?.category);
+            serviceMetaMap.set(sid, {
+              serviceName: sname,
+              currentStages: rawCatalog.map((st: any) => (typeof st === 'string' ? st : st?.key)).filter(Boolean),
+            });
+          }
+        }
+      }
+
+      pendingAppointments.push({
+        appointment: apt,
+        resolvedStages,
+        serviceIds: uniqueServiceIds,
+        serviceNames: uniqueServiceNames,
+      });
+    }
+
+    const byService = [...driftedCountByServiceId.entries()]
+      .map(([serviceId, pendingCount]) => {
+        const meta = serviceMetaMap.get(serviceId);
+        return {
+          serviceId,
+          serviceName: meta?.serviceName || 'Serviço',
+          pendingCount,
+          currentStages: meta?.currentStages || [],
+        };
+      })
+      .sort((a, b) => b.pendingCount - a.pendingCount || a.serviceName.localeCompare(b.serviceName));
+
+    return { pendingAppointments, driftedCountByServiceId, byService };
+  }
+
   async listServices(includeInactive = false) {
     const prisma = await this.prisma();
     const services = await prisma.petService.findMany({
@@ -1399,6 +1583,7 @@ export class PetshopService {
     const componentsMap = new Map<string, any>(services.map(s => [s.id, s]));
     const addonRows = await prisma.tenantSettings.findMany({ where: { id: { startsWith: 'petshop_addon:' } }, select: { id: true, paymentMethodsConfig: true } });
     const addonByService = new Map(addonRows.map(row => [row.id, parseAddonSettings(row.paymentMethodsConfig)]));
+    const { driftedCountByServiceId } = await this.collectOpenDriftedAppointments(prisma);
 
     return services.map(svc => {
       const range = this.pricing.calculatePriceRange(svc, componentsMap);
@@ -1407,6 +1592,7 @@ export class PetshopService {
         ...addonByService.get(addonSettingsId(svc.id)),
         customStages: (svc as any).customStages || this.pricing.suggestStages(svc.name, svc.category),
         priceRange: range,
+        driftedOpenAppointmentsCount: driftedCountByServiceId.get(svc.id) || 0,
       };
     });
   }
@@ -1457,6 +1643,7 @@ export class PetshopService {
           },
         })
       : 0;
+    const { pendingAppointments } = await this.collectOpenDriftedAppointments(prisma, id);
     return {
       ...svc,
       ...parseAddonSettings(addonRow?.paymentMethodsConfig),
@@ -1464,7 +1651,71 @@ export class PetshopService {
       priceRange: range,
       scheduledOpenAppointmentsCount,
       protectedAppointmentsCount,
+      driftedOpenAppointmentsCount: pendingAppointments.length,
     };
+  }
+
+  async getPendingStagesSync() {
+    const prisma = await this.prisma();
+    const { pendingAppointments, byService } = await this.collectOpenDriftedAppointments(prisma);
+    return {
+      totalPendingCount: pendingAppointments.length,
+      byService,
+    };
+  }
+
+  async syncAllPendingServiceStages(body?: any, req?: any) {
+    const prisma = await this.prisma();
+    const { userId } = this.tenantContext.get();
+    const displayName =
+      (await this.resolveUserDisplayName(prisma, userId, req)) ||
+      req?.user?.name ||
+      req?.user?.email ||
+      'Administrador';
+    const filterServiceId = optionalText(body?.serviceId) || undefined;
+    const nowIso = new Date().toISOString();
+
+    return prisma.$transaction(async tx => {
+      if (typeof tx.$queryRaw === 'function') {
+        await tx.$queryRaw(
+          Prisma.sql`SELECT id FROM pet_appointments WHERE status IN ('requested', 'scheduled', 'confirmed', 'checked_in') ORDER BY id FOR UPDATE`,
+        );
+      }
+
+      const { pendingAppointments, byService } = await this.collectOpenDriftedAppointments(tx, filterServiceId);
+      const updatedServiceIds = new Set<string>();
+      let updatedCount = 0;
+
+      for (const item of pendingAppointments) {
+        const apt = item.appointment;
+        const existingHistory = Array.isArray(apt.stageHistory) ? [...(apt.stageHistory as any[])] : [];
+        existingHistory.push({
+          kind: 'service_stages_synced',
+          status: apt.status,
+          label: `Etapas atualizadas: ${item.serviceNames.join(' + ')}`,
+          notes: 'Etapas sincronizadas em lote com o cadastro atual do serviço.',
+          at: nowIso,
+          userId: userId || null,
+          userName: displayName,
+        });
+
+        await tx.petAppointment.update({
+          where: { id: apt.id },
+          data: {
+            customStages: item.resolvedStages,
+            stageHistory: existingHistory,
+          },
+        });
+        updatedCount += 1;
+        for (const sid of item.serviceIds) updatedServiceIds.add(sid);
+      }
+
+      return {
+        updatedCount,
+        updatedServicesCount: updatedServiceIds.size,
+        byService,
+      };
+    }, { timeout: 60_000, maxWait: 10_000 });
   }
 
   async calculateServicePrice(id: string, criteria: any) {
@@ -2146,7 +2397,6 @@ export class PetshopService {
             },
           },
           commissions: {
-            where: { state: { not: 'REVERSED' } },
             select: { id: true, stageKey: true },
           },
         },
@@ -2171,9 +2421,7 @@ export class PetshopService {
       const updatedServiceObj = { ...service, customStages: nextServiceStages };
 
       for (const apt of appointments) {
-        const hasExecutedTrackedStage =
-          Array.isArray(apt.commissions) &&
-          apt.commissions.some((c: any) => !['service_added'].includes(String(c?.stageKey || '')));
+        const hasExecutedTrackedStage = hasExecutedServiceStage(apt);
 
         if (!OPEN_ELIGIBLE_STATUSES.has(apt.status) || hasExecutedTrackedStage) {
           skippedActiveOrCompletedCount += 1;
@@ -2269,7 +2517,7 @@ export class PetshopService {
     return { success: true };
   }
 
-  async listAppointments(from?: string, to?: string) {
+  async listAppointments(from?: string, to?: string, complete = false) {
     const prisma = await this.prisma();
     const now = new Date();
     const start = from ? optionalDate(from, 'Data inicial')! : new Date(now.getTime() - 7 * 86_400_000);
@@ -2311,8 +2559,8 @@ export class PetshopService {
           },
         },
       },
-      orderBy: { startsAt: 'asc' },
-      take: 1000,
+      orderBy: [{ startsAt: 'asc' }, { id: 'asc' }],
+      take: complete ? undefined : 1000,
     });
 
     const enriched = await this.attachPaymentStatus(
@@ -3378,7 +3626,7 @@ export class PetshopService {
           const comms = await tx.petCommission.findMany({
             where: { appointmentServiceId: svc.id },
           });
-          if (comms.some((row: any) => ['APPROVED', 'PAID', 'REVERSED'].includes(row.state))) {
+          if (comms.some((row: any) => row.closingId || ['APPROVED', 'PAID', 'REVERSED'].includes(row.state))) {
             throw new BadRequestException(
               'Este item possui comissão aprovada, paga ou estornada. Não é possível alterar o valor sem perder a auditoria.',
             );
@@ -3391,13 +3639,14 @@ export class PetshopService {
                 : row.ruleKind === 'FIXED'
                   ? new Prisma.Decimal(row.ruleValue).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
                   : new Prisma.Decimal(0);
-            await tx.petCommission.update({
-              where: { id: row.id },
+            const changed = await tx.petCommission.updateMany({
+              where: { id: row.id, state: { in: ['PENDING', 'AWAITING_PAYMENT'] }, closingId: null },
               data: {
                 baseAmount: nextDec,
                 amount: nextCommissionAmt,
               },
             });
+            if (changed.count !== 1) throw new ConflictException('Comissão alterada simultaneamente. Atualize o atendimento.');
           }
         }
 
@@ -4211,6 +4460,7 @@ export class PetshopService {
             appointmentId: id,
             stageKey,
             state: { in: ['PENDING', 'AWAITING_PAYMENT'] },
+            closingId: null,
             operatorId: { not: recipient.id },
           },
           data: { operatorId: recipient.id },

@@ -12,6 +12,7 @@ import {
   type EditAppointmentServicePriceTarget,
 } from './EditAppointmentServicePriceModal';
 import { PendingReceivablesModal } from './PendingReceivablesModal';
+import { PortalBookingConfigModal } from './PortalBookingConfigModal';
 import {
   type AgendaPaymentFilter,
   type AgendaTaxiFilter,
@@ -53,6 +54,7 @@ import {
   MessageSquare,
   CreditCard,
   Filter,
+  Globe,
   History,
   Loader2,
   Lock,
@@ -357,6 +359,7 @@ export default function PetshopAgendaPage() {
   const [selectedSize, setSelectedSize] = useState('all');
   const [hideCompleted, setHideCompleted] = useState(false);
   const [openPendingReceivables, setOpenPendingReceivables] = useState(false);
+  const [openPortalConfig, setOpenPortalConfig] = useState(false);
 
   const hasActiveFilters = Boolean(
     searchTerm.trim() ||
@@ -1093,6 +1096,20 @@ export default function PetshopAgendaPage() {
 
   useEffect(() => {
     loadAppointments();
+  }, [monday, anchorDate, viewMode]);
+
+  useEffect(() => {
+    const refreshSilently = () => {
+      if (document.visibilityState === 'visible') {
+        void loadAppointments(false);
+      }
+    };
+    const interval = setInterval(refreshSilently, 30_000);
+    document.addEventListener('visibilitychange', refreshSilently);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', refreshSilently);
+    };
   }, [monday, anchorDate, viewMode]);
 
   useEffect(() => {
@@ -2322,14 +2339,24 @@ export default function PetshopAgendaPage() {
             <p className="mt-1 text-xs leading-relaxed text-emerald-100/90 max-w-[215px]">
               Visualize, organize e acompanhe os atendimentos da sua equipe em um só lugar.
             </p>
-            <button
-              type="button"
-              onClick={() => handleOpenNewForDay(anchorDate)}
-              className="mt-3.5 inline-flex items-center gap-1.5 rounded-xl bg-white px-3.5 py-2 text-xs font-bold text-teal-900 shadow-xs transition hover:bg-emerald-50 active:scale-95 cursor-pointer"
-            >
-              <Plus size={15} className="text-teal-800" strokeWidth={2.5} />
-              <span>Novo agendamento</span>
-            </button>
+            <div className="mt-3.5 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleOpenNewForDay(anchorDate)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3.5 py-2 text-xs font-bold text-teal-900 shadow-xs transition hover:bg-emerald-50 active:scale-95 cursor-pointer"
+              >
+                <Plus size={15} className="text-teal-800" strokeWidth={2.5} />
+                <span>Novo agendamento</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setOpenPortalConfig(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-white/30 bg-white/15 px-3 py-2 text-xs font-bold text-white backdrop-blur transition hover:bg-white/25 cursor-pointer"
+              >
+                <Globe size={14} />
+                <span>Link Online</span>
+              </button>
+            </div>
           </div>
 
           {/* Imagem do Cão e Gato à direita */}
@@ -2350,14 +2377,24 @@ export default function PetshopAgendaPage() {
           title="Agenda e Etapas dos Pets"
           description="Visualize, organize e acompanhe os atendimentos da sua equipe em um só lugar."
           action={
-            <button
-              type="button"
-              onClick={() => handleOpenNewForDay(anchorDate)}
-              className="flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-xl bg-teal-700 px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-teal-800"
-            >
-              <Plus aria-hidden="true" size={18} />
-              Novo agendamento
-            </button>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setOpenPortalConfig(true)}
+                className="flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-xl border border-teal-200 bg-white px-4 text-sm font-semibold text-teal-800 shadow-2xs transition hover:bg-teal-50"
+              >
+                <Globe aria-hidden="true" size={17} />
+                Agendamento Online
+              </button>
+              <button
+                type="button"
+                onClick={() => handleOpenNewForDay(anchorDate)}
+                className="flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-xl bg-teal-700 px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-teal-800"
+              >
+                <Plus aria-hidden="true" size={18} />
+                Novo agendamento
+              </button>
+            </div>
           }
         />
       </div>
@@ -3114,7 +3151,15 @@ export default function PetshopAgendaPage() {
                                     {item.pet?.name}
                                   </h4>
                                 </div>
-                                <div className="ml-auto shrink-0">
+                                <div className="ml-auto flex shrink-0 items-center gap-1">
+                                  {item.source === 'client_portal' && (
+                                    <span
+                                      title="Agendado online pelo cliente"
+                                      className="inline-flex items-center gap-0.5 rounded-md border border-teal-200 bg-teal-50 px-1 py-0.5 text-[9px] font-bold text-teal-800 whitespace-nowrap"
+                                    >
+                                      Online
+                                    </span>
+                                  )}
                                   {renderStatusBadge(item.status, item, true)}
                                 </div>
                               </div>
@@ -3504,6 +3549,15 @@ export default function PetshopAgendaPage() {
                       <div className="flex flex-wrap items-center gap-3 @min-[820px]:flex-nowrap">
                         <div className="flex w-full shrink-0 flex-wrap items-start gap-1.5 @min-[820px]:w-[130px] @min-[1120px]:w-[170px]">
                           {renderStatusBadge(item.status, item, false)}
+                          {item.source === 'client_portal' && (
+                            <span
+                              title="Agendado online pelo cliente"
+                              className="inline-flex items-center gap-1 rounded-md border border-teal-200 bg-teal-50 px-2 py-0.5 text-[11px] font-semibold text-teal-800 whitespace-nowrap"
+                            >
+                              <Globe size={11} className="text-teal-700" aria-hidden="true" />
+                              Online
+                            </span>
+                          )}
                           {renderChargeBadge(item)}
                           {renderPaidBadge(item, true)}
                           {renderPackageBadge(item, false)}
@@ -4009,9 +4063,15 @@ export default function PetshopAgendaPage() {
             <div className="flex items-center gap-3.5 rounded-2xl border border-zinc-200 bg-zinc-50 p-4">
               <PetAvatar pet={selectedAppointment.pet} size="lg" />
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-base font-bold text-zinc-900">{selectedAppointment.pet?.name}</h3>
                   {renderStatusBadge(selectedAppointment.status, selectedAppointment)}
+                  {selectedAppointment.source === 'client_portal' && (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-teal-200 bg-teal-50 px-2 py-0.5 text-[11px] font-semibold text-teal-800">
+                      <Globe size={11} className="text-teal-700" aria-hidden="true" />
+                      Agendado Online
+                    </span>
+                  )}
                 </div>
                 <p className="text-xs text-zinc-600 mt-0.5">
                   Tutor(a): <strong>{selectedAppointment.customer?.name}</strong> ·{' '}
@@ -6663,6 +6723,10 @@ export default function PetshopAgendaPage() {
         onChargeAppointment={async (apt, prepay, addonOnly) => {
           await handleChargeAppointment(apt, prepay, addonOnly);
         }}
+      />
+      <PortalBookingConfigModal
+        open={openPortalConfig}
+        onClose={() => setOpenPortalConfig(false)}
       />
     </div>
   );

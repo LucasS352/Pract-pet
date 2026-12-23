@@ -75,14 +75,14 @@ describe('PetshopCommissionsService', () => {
       petCommissionRule: { findMany: jest.fn().mockResolvedValue([rule('PERCENT', '10')]) },
       petCommission: {
         findUnique: jest.fn().mockResolvedValue({ id: 'commission-1', state: 'PENDING', executedAt }),
-        update: jest.fn(), createMany: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }), createMany: jest.fn(),
       },
     } as any;
     await service.recordExecution(tx, { id: 'appointment-1', pet: { size: 'small' }, services: [{
       id: 'session-1', serviceId: 'bath', priceSnapshot: D(0), coverageStatus: 'consumed',
       customerPackageItem: { unitValueSnapshot: D('30.00') },
     }] }, 'bathing', 'banhista', new Date('2026-11-17T16:00:00Z'));
-    expect(tx.petCommission.update).toHaveBeenCalledWith({ where: { id: 'commission-1' }, data: expect.objectContaining({
+    expect(tx.petCommission.updateMany).toHaveBeenCalledWith({ where: { id: 'commission-1', state: { in: ['PENDING', 'AWAITING_PAYMENT'] }, closingId: null }, data: expect.objectContaining({
       operatorId: 'banhista', executedAt, baseAmount: D('30.00'), amount: D('3.00'),
     }) });
     expect(tx.petCommission.createMany).not.toHaveBeenCalled();
@@ -648,6 +648,141 @@ describe('PetshopCommissionsService', () => {
     expect((saved as any).recalculatedPendingCount).toBe(1);
     expect(addonUpdates[0].data).toEqual(
       expect.objectContaining({ ruleId: 'addon-r2', ruleVersion: 2, ruleKind: 'FIXED', amount: D('9.50') }),
+    );
+  });
+
+  it('gera comissão para etapa herdada no agendamento quando o catálogo atual do serviço removeu a etapa intermediária', async () => {
+    const created: any[] = [];
+    const rules = [
+      {
+        id: 'rule-fin',
+        stageKey: 'finishing',
+        kind: 'FIXED',
+        value: D('0.50'),
+        version: 1,
+        serviceId: 'svc-bath-clip',
+        operatorId: null,
+        scopeKey: 'finishing:svc-bath-clip:*',
+      },
+    ];
+    const tx = {
+      petCommissionRule: { findMany: jest.fn().mockResolvedValue(rules) },
+      petCommission: {
+        createMany: jest.fn().mockImplementation(({ data }) => {
+          created.push(...data);
+        }),
+      },
+    } as any;
+
+    await service.recordExecution(
+      tx,
+      {
+        id: 'apt-legacy',
+        pet: { size: 'small' },
+        customStages: ['checked_in', 'bathing', 'finishing', 'ready'],
+        services: [
+          {
+            id: 'as-1',
+            serviceId: 'svc-bath-clip',
+            priceSnapshot: D('80.00'),
+            service: {
+              id: 'svc-bath-clip',
+              serviceType: 'INDIVIDUAL',
+              customStages: ['checked_in', 'bathing', 'grooming', 'ready'],
+            },
+          },
+        ],
+      },
+      'finishing',
+      'op-miria',
+      new Date('2026-12-10T15:00:00Z'),
+    );
+
+    expect(created).toHaveLength(1);
+    expect(created[0]).toEqual(
+      expect.objectContaining({
+        appointmentServiceId: 'as-1',
+        stageKey: 'finishing',
+        ruleId: 'rule-fin',
+      }),
+    );
+    expect(created[0].amount.toString()).toBe('0.5');
+  });
+
+  it('em agendamento multi-serviço não credita comissão ao serviço irmão quando outro serviço do catálogo reivindica explicitamente a etapa', async () => {
+    const created: any[] = [];
+    const rules = [
+      {
+        id: 'rule-groom-bath',
+        stageKey: 'grooming',
+        kind: 'FIXED',
+        value: D('1.00'),
+        version: 1,
+        serviceId: 'svc-bath',
+        operatorId: null,
+        scopeKey: 'grooming:svc-bath:*',
+      },
+      {
+        id: 'rule-groom-trim',
+        stageKey: 'grooming',
+        kind: 'FIXED',
+        value: D('2.00'),
+        version: 1,
+        serviceId: 'svc-trim',
+        operatorId: null,
+        scopeKey: 'grooming:svc-trim:*',
+      },
+    ];
+    const tx = {
+      petCommissionRule: { findMany: jest.fn().mockResolvedValue(rules) },
+      petCommission: {
+        createMany: jest.fn().mockImplementation(({ data }) => {
+          created.push(...data);
+        }),
+      },
+    } as any;
+
+    await service.recordExecution(
+      tx,
+      {
+        id: 'apt-multi',
+        pet: { size: 'small' },
+        customStages: ['checked_in', 'bathing', 'grooming', 'ready'],
+        services: [
+          {
+            id: 'as-bath',
+            serviceId: 'svc-bath',
+            priceSnapshot: D('50.00'),
+            service: {
+              id: 'svc-bath',
+              serviceType: 'INDIVIDUAL',
+              customStages: ['checked_in', 'bathing', 'ready'],
+            },
+          },
+          {
+            id: 'as-trim',
+            serviceId: 'svc-trim',
+            priceSnapshot: D('40.00'),
+            service: {
+              id: 'svc-trim',
+              serviceType: 'INDIVIDUAL',
+              customStages: ['checked_in', 'grooming', 'ready'],
+            },
+          },
+        ],
+      },
+      'grooming',
+      'op-1',
+      new Date('2026-12-10T15:00:00Z'),
+    );
+
+    expect(created).toHaveLength(1);
+    expect(created[0]).toEqual(
+      expect.objectContaining({
+        appointmentServiceId: 'as-trim',
+        stageKey: 'grooming',
+        ruleId: 'rule-groom-trim',
+      }),
     );
   });
 });

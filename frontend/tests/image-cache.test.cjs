@@ -9,7 +9,7 @@ class Strategy { constructor(options) { this.options = options; this.kind = this
 class CacheFirst extends Strategy {} class NetworkFirst extends Strategy {} class StaleWhileRevalidate extends Strategy {}
 const noop = () => {};
 vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist/sw.js'), 'utf8'), {
-  self: { define: true, skipWaiting: noop },
+  self: { addEventListener: noop, define: true, skipWaiting: noop },
   define: (_deps, factory) => factory({
     clientsClaim: noop, precacheAndRoute: noop, cleanupOutdatedCaches: noop,
     NavigationRoute: class {}, createHandlerBoundToURL: noop,

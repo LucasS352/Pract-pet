@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, FormEvent } from 'react';
+import { shouldSyncServiceStages } from './service-stage-sync';
 import {
   Bath,
   Stethoscope,
@@ -12,6 +13,7 @@ import {
   PawPrint,
   Check,
   AlertCircle,
+  AlertTriangle,
   HelpCircle,
   ArrowRight,
   TrendingDown,
@@ -211,6 +213,9 @@ export function ServiceEditorModal({
   const [customStagesModified, setCustomStagesModified] = useState(false);
   const [scheduledOpenCount, setScheduledOpenCount] = useState(0);
   const [protectedApptCount, setProtectedApptCount] = useState(0);
+  const [driftedOpenCount, setDriftedOpenCount] = useState(0);
+  const [stagesEditedInSession, setStagesEditedInSession] = useState(false);
+  const [autoSyncOnSave, setAutoSyncOnSave] = useState(true);
   const [syncConfirmOpen, setSyncConfirmOpen] = useState(false);
   const [syncingStages, setSyncingStages] = useState(false);
 
@@ -276,6 +281,9 @@ export function ServiceEditorModal({
           setHasLegacyCommission(Boolean(s.legacyCommissionPercent));
           setScheduledOpenCount(Number(s.scheduledOpenAppointmentsCount || 0));
           setProtectedApptCount(Number(s.protectedAppointmentsCount || 0));
+          setDriftedOpenCount(Number(s.driftedOpenAppointmentsCount || 0));
+          setStagesEditedInSession(false);
+          setAutoSyncOnSave(true);
           setSyncConfirmOpen(false);
 
           if (s.customStages && Array.isArray(s.customStages) && s.customStages.length > 0) {
@@ -449,6 +457,9 @@ export function ServiceEditorModal({
       setCustomStagesModified(false);
       setScheduledOpenCount(0);
       setProtectedApptCount(0);
+      setDriftedOpenCount(0);
+      setStagesEditedInSession(false);
+      setAutoSyncOnSave(true);
       setSyncConfirmOpen(false);
       setSyncingStages(false);
       setActiveTab('pricing');
@@ -650,6 +661,7 @@ export function ServiceEditorModal({
     setSelectedStages(preset.stages);
     setStagePresetId(preset.id);
     setCustomStagesModified(true);
+    setStagesEditedInSession(true);
   };
 
   const getStageDisplayName = (key: string) => {
@@ -673,6 +685,7 @@ export function ServiceEditorModal({
     setStageCustomLabels(prev => ({ ...prev, [key]: clean }));
     setEditingStageKey(null);
     setCustomStagesModified(true);
+    setStagesEditedInSession(true);
     toast.success(`Nome da etapa alterado para "${clean}" neste serviço.`);
   };
 
@@ -684,6 +697,7 @@ export function ServiceEditorModal({
     });
     setEditingStageKey(null);
     setCustomStagesModified(true);
+    setStagesEditedInSession(true);
     toast.info('Nome da etapa restaurado para o padrão da loja.');
   };
 
@@ -745,6 +759,7 @@ export function ServiceEditorModal({
     setNewCustomStageDesc('');
     setShowAddCustomStage(false);
     setCustomStagesModified(true);
+    setStagesEditedInSession(true);
     setStagePresetId('custom');
     toast.success(`Etapa "${clean}" adicionada a este serviço!`);
   };
@@ -758,12 +773,14 @@ export function ServiceEditorModal({
       return copy;
     });
     setCustomStagesModified(true);
+    setStagesEditedInSession(true);
     setStagePresetId('custom');
     toast.info('Etapa personalizada removida deste serviço.');
   };
 
   const handleToggleStage = (key: string) => {
     setCustomStagesModified(true);
+    setStagesEditedInSession(true);
     setStagePresetId('custom');
 
     setSelectedStages(prev => {
@@ -826,6 +843,8 @@ export function ServiceEditorModal({
         skippedActiveOrCompletedCount = 0,
       } = res.data || {};
       setCustomStagesModified(false);
+      setDriftedOpenCount(0);
+      setStagesEditedInSession(false);
       setSyncConfirmOpen(false);
       onStagesSynced?.();
 
@@ -957,7 +976,31 @@ export function ServiceEditorModal({
 
       if (serviceId) {
         await api.patch(`/petshop/services/${serviceId}`, payload);
-        toast.success('Serviço atualizado com sucesso!');
+        if (shouldSyncServiceStages({ stagesEditedInSession, driftedOpenCount, autoSyncOnSave, scheduledOpenCount })) {
+          try {
+            const syncRes = await api.post<{ updatedCount: number }>(
+              `/petshop/services/${serviceId}/sync-stages`,
+              { customStages: buildFormattedCustomStages() },
+            );
+            const synced = Number(syncRes.data?.updatedCount || 0);
+            if (synced > 0) {
+              toast.success(
+                `Serviço salvo e ${synced} agendamento(s) em aberto atualizado(s) com as novas etapas!`,
+              );
+            } else {
+              toast.success('Serviço atualizado com sucesso!');
+            }
+            setDriftedOpenCount(0);
+            setStagesEditedInSession(false);
+            onStagesSynced?.();
+          } catch {
+            toast.warning('Serviço salvo, mas a sincronização falhou. Tente atualizar os agendamentos novamente.');
+            onStagesSynced?.();
+            return;
+          }
+        } else {
+          toast.success('Serviço atualizado com sucesso!');
+        }
       } else {
         await api.post('/petshop/services', payload);
         toast.success(
@@ -1398,12 +1441,47 @@ export function ServiceEditorModal({
             </div>
           )}
 
+          {serviceId && driftedOpenCount > 0 && !stagesEditedInSession && (
+            <div className="rounded-2xl border-2 border-amber-300 bg-amber-50 p-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 shadow-2xs">
+              <div className="flex items-start gap-2.5">
+                <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-800 border border-amber-200">
+                  <AlertTriangle size={16} />
+                </span>
+                <div className="text-xs text-amber-950 space-y-0.5">
+                  <p className="font-bold">
+                    {driftedOpenCount} agendamento(s) em aberto com etapas antigas deste serviço
+                  </p>
+                  <p className="text-[11px] text-amber-900">
+                    Esses agendamentos foram marcados antes de editar este serviço e ainda usam o fluxo antigo (o que pode bloquear novas etapas e comissões).
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleSyncScheduledStages()}
+                disabled={syncingStages}
+                className="shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-bold text-white shadow-2xs hover:bg-amber-700 disabled:opacity-50 transition cursor-pointer"
+              >
+                <RefreshCw size={13} className={syncingStages ? 'animate-spin' : ''} />
+                {syncingStages ? 'Atualizando...' : `Atualizar esses ${driftedOpenCount} agora`}
+              </button>
+            </div>
+          )}
+
           {/* 7. CONFIGURAÇÕES AVANÇADAS (SANFONA / DETAILS) */}
-          <details className="group rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-2xs">
+          <details
+            open={driftedOpenCount > 0 ? true : undefined}
+            className="group rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-2xs"
+          >
             <summary className="flex items-center justify-between px-4 py-3 text-xs font-bold text-slate-700 cursor-pointer hover:bg-slate-50 select-none">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <Workflow size={15} className="text-[#0d6e5a]" />
                 <span>Opções Avançadas (Etapas na Agenda, Cor, Observações)</span>
+                {driftedOpenCount > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 border border-amber-300 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                    {driftedOpenCount} agendamento(s) desatualizado(s)
+                  </span>
+                )}
               </div>
               <ChevronDown size={14} className="text-slate-400 transition-transform group-open:rotate-180" />
             </summary>
@@ -1605,6 +1683,26 @@ export function ServiceEditorModal({
               </div>
             </div>
           </details>
+
+          {serviceId && (stagesEditedInSession || driftedOpenCount > 0) && scheduledOpenCount > 0 && (
+            <label className="flex items-start gap-2.5 rounded-2xl border border-teal-200 bg-teal-50/70 p-3 text-xs text-teal-950 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoSyncOnSave}
+                onChange={e => setAutoSyncOnSave(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-teal-400 text-[#0d6e5a] focus:ring-[#0d6e5a]"
+              />
+              <div className="space-y-0.5">
+                <span className="block font-bold">
+                  Aplicar também estas etapas nos {scheduledOpenCount} agendamento(s) em aberto ao salvar
+                </span>
+                <span className="block text-[11px] text-teal-900">
+                  Mantém comissões e etapas sincronizadas nos agendamentos que ainda não começaram.
+                  {protectedApptCount > 0 && ` (${protectedApptCount} já iniciado(s)/concluído(s) preservado(s))`}
+                </span>
+              </div>
+            </label>
+          )}
 
           {/* 8. BOTÕES INFERIORES */}
           <div className="sticky bottom-0 z-10 -mx-4 -mb-4 sm:-mx-5 sm:-mb-5 flex items-center justify-between gap-3 border-t border-slate-200 bg-white/95 px-4 py-3 sm:px-5 sm:py-3.5 backdrop-blur">

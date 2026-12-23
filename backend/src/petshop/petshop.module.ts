@@ -24,6 +24,12 @@ import { PetshopCommissionsService } from './petshop-commissions.service';
     PetshopCommissionsService,
     PetshopAccessGuard,
   ],
-  exports: [PetshopPackagesService, PetshopWhatsappService, PetshopPricingService],
+  exports: [
+    PetshopService,
+    PetshopPackagesService,
+    PetshopWhatsappService,
+    PetshopPricingService,
+    PetshopCommissionsService,
+  ],
 })
 export class PetshopModule {}

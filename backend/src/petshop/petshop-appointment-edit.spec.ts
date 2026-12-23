@@ -219,9 +219,11 @@ describe('PetshopService — Edição de valor de serviço/diferença (updateApp
       },
       petCommission: {
         findMany: jest.fn().mockResolvedValue(opts?.commissions ?? []),
-        update: jest.fn().mockImplementation(async ({ where, data }) => {
+        updateMany: jest.fn().mockImplementation(async ({ where, data }) => {
+          expect(where.state).toEqual({ in: ['PENDING', 'AWAITING_PAYMENT'] });
+          expect(where.closingId).toBeNull();
           updatedCommissions.push({ id: where.id, ...data });
-          return { id: where.id, ...data };
+          return { count: 1 };
         }),
       },
     };
@@ -309,7 +311,7 @@ describe('PetshopService — Edição de valor de serviço/diferença (updateApp
     expect(h.updatedAppointmentServices[0].customerPackageId).toBeNull();
   });
 
-  it('recalcula comissão PERCENT pendente ao editar valor de serviço avulso não pago', async () => {
+  it.each(['PENDING', 'AWAITING_PAYMENT'])('recalcula comissão PERCENT %s ao editar valor de serviço avulso não pago', async state => {
     const h = buildPriceHarness({
       serviceRow: {
         serviceId: 'srv-extra',
@@ -321,7 +323,7 @@ describe('PetshopService — Edição de valor de serviço/diferença (updateApp
       },
       contract: null,
       commissions: [
-        { id: 'comm-1', state: 'PENDING', ruleKind: 'PERCENT', ruleValue: 25 },
+        { id: 'comm-1', state, ruleKind: 'PERCENT', ruleValue: 25 },
       ],
     });
 
@@ -352,6 +354,17 @@ describe('PetshopService — Edição de valor de serviço/diferença (updateApp
     await expect(
       charged.service.updateAppointmentServicePrice('apt-1', 'apt-svc-1', { price: 50 }),
     ).rejects.toThrow(BadRequestException);
+  });
+
+  it.each(['APPROVED', 'PAID', 'REVERSED', 'PENDING'])('preserva comissão %s com fechamento ao editar preço', async state => {
+    const h = buildPriceHarness({
+      serviceRow: { priceSnapshot: 40, coveredAmount: 0, customerPackageId: null, coverageStatus: 'none' },
+      contract: null,
+      commissions: [{ id: 'closed', state, closingId: 'closing', ruleKind: 'PERCENT', ruleValue: 25 }],
+    });
+    await expect(h.service.updateAppointmentServicePrice('apt-1', 'apt-svc-1', { price: 60 }, { user: { role: 'admin' } })).rejects.toThrow(BadRequestException);
+    expect(h.updatedCommissions).toHaveLength(0);
+    expect(h.updatedAppointmentServices).toHaveLength(0);
   });
 });
 
@@ -941,6 +954,77 @@ describe('preservação de comissões específicas ao salvar etapas da loja (upd
         scopeKey: 'grooming:*:*',
         stageKey: 'grooming',
         kind: 'FIXED',
+      }),
+    );
+  });
+});
+
+describe('detecção e sincronização global de etapas pendentes em agendamentos abertos', () => {
+  it('lista pendências e sincroniza em lote apenas agendamentos em aberto sem etapas executadas cujo fluxo divergiu do catálogo', async () => {
+    const { service, prisma, tx } = fixture();
+    const svc = {
+      id: 'svc-bath-clip',
+      name: 'Banho + tosa na máquina',
+      category: 'Tosa',
+      active: true,
+      customStages: ['checked_in', 'bathing', 'grooming', 'ready'],
+      comboItems: [],
+    };
+    const appointments = [
+      {
+        id: 'apt-drifted',
+        status: 'scheduled',
+        customStages: ['checked_in', 'bathing', 'finishing', 'ready'],
+        stageHistory: [],
+        commissions: [],
+        services: [{ id: 'as-1', serviceId: 'svc-bath-clip', comboParentId: null, nameSnapshot: svc.name, service: svc }],
+      },
+      {
+        id: 'apt-synced',
+        status: 'scheduled',
+        customStages: ['checked_in', 'bathing', 'grooming', 'ready'],
+        stageHistory: [],
+        commissions: [],
+        services: [{ id: 'as-2', serviceId: 'svc-bath-clip', comboParentId: null, nameSnapshot: svc.name, service: svc }],
+      },
+      {
+        id: 'apt-started',
+        status: 'scheduled',
+        customStages: ['checked_in', 'bathing', 'finishing', 'ready'],
+        stageHistory: [],
+        commissions: [{ id: 'c-1', stageKey: 'bathing' }],
+        services: [{ id: 'as-3', serviceId: 'svc-bath-clip', comboParentId: null, nameSnapshot: svc.name, service: svc }],
+      },
+    ];
+
+    prisma.petService.findMany = jest.fn().mockResolvedValue([svc]);
+    prisma.petAppointment.findMany = jest.fn().mockResolvedValue(appointments);
+    tx.petAppointment.findMany = jest.fn().mockResolvedValue(appointments);
+    tx.petAppointment.update = jest.fn().mockResolvedValue({});
+
+    const pending = await service.getPendingStagesSync();
+    expect(pending.totalPendingCount).toBe(1);
+    expect(pending.byService).toEqual([
+      expect.objectContaining({
+        serviceId: 'svc-bath-clip',
+        serviceName: 'Banho + tosa na máquina',
+        pendingCount: 1,
+      }),
+    ]);
+
+    const result = await service.syncAllPendingServiceStages();
+    expect(result.updatedCount).toBe(1);
+    expect(result.updatedServicesCount).toBe(1);
+    expect(tx.petAppointment.update).toHaveBeenCalledTimes(1);
+    expect(tx.petAppointment.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'apt-drifted' },
+        data: expect.objectContaining({
+          customStages: ['checked_in', 'bathing', 'grooming', 'ready'],
+          stageHistory: expect.arrayContaining([
+            expect.objectContaining({ kind: 'service_stages_synced' }),
+          ]),
+        }),
       }),
     );
   });

@@ -85,6 +85,13 @@ async function bootstrap() {
         message: 'Muitas requisições administrativas. Aguarde um minuto.',
       },
       {
+        name: 'public-portal-auth',
+        match: req => /\/api\/petshop\/public\/[^/]+\/(identify|register)$/.test(normPath(req)),
+        windowMs: minute,
+        max: 30,
+        message: 'Muitas tentativas seguidas. Aguarde um minuto e tente novamente.',
+      },
+      {
         name: 'public',
         match: req => /\/api\/(petshop\/public|demo)/.test(normPath(req)),
         windowMs: minute,

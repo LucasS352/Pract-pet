@@ -32,6 +32,7 @@ import { BackupsModule } from './backups/backups.module';
 import { DemoModule } from './demo/demo.module';
 import { ImageMaintenanceModule } from './maintenance/image-maintenance.module';
 import { PetshopModule } from './petshop/petshop.module';
+import { WhatsappMcpModule } from './whatsapp-mcp/whatsapp-mcp.module';
 
 @Module({
   imports: [
@@ -63,6 +64,7 @@ import { PetshopModule } from './petshop/petshop.module';
     ComandasModule,
     VitrineModule,
     PetshopModule,
+    WhatsappMcpModule,
     // Demo — só carrega quando APP_MODE=demo (servidor Smartek)
     ...(process.env.APP_MODE === 'demo' ? [DemoModule] : []),
   ],
